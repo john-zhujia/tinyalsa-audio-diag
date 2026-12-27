@@ -16,6 +16,7 @@ option(TINYALSA_USES_PLUGINS "Whether or not to build with plugin support" ON)
 option(TINYALSA_BUILD_EXAMPLES "Build examples" ON)
 option(TINYALSA_BUILD_UTILS "Build utility tools" ON)
 option(TINYALSA_BUILD_AUDIO_DIAG "Build audio-diag diagnostic tool" ON)
+option(AUDIO_DIAG_ENABLE_KWS "Enable ONNX Runtime C API KWS inference in audio-diag" ON)
 option(ENABLE_SANITIZERS "Build audio-diag with ASan + UBSan" OFF)
 option(ENABLE_TSAN "Build audio-diag with ThreadSanitizer" OFF)
 
@@ -80,17 +81,39 @@ endif()
 # Custom Project 2: audio-diag (dual-thread capture & anomaly diagnostic tool)
 if(TINYALSA_BUILD_AUDIO_DIAG)
     find_package(Threads REQUIRED)
-    add_library("audio_diag_core" STATIC
+    set(AUDIO_DIAG_CORE_SRCS
         "audio_diag/wav_writer.c"
         "audio_diag/audio_queue.c"
         "audio_diag/audio_source.c"
-        "audio_diag/audio_diag.c")
+        "audio_diag/audio_diag.c"
+        "audio_diag/kws_mel.c")
+
+    set(ORT_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/onnxruntime")
+    set(HAS_LOCAL_ORT OFF)
+    if(AUDIO_DIAG_ENABLE_KWS AND NOT ENABLE_TSAN AND EXISTS "${ORT_ROOT}/include/onnxruntime_c_api.h")
+        set(HAS_LOCAL_ORT ON)
+        list(APPEND AUDIO_DIAG_CORE_SRCS "audio_diag/audio_kws.c")
+    endif()
+
+    add_library("audio_diag_core" STATIC ${AUDIO_DIAG_CORE_SRCS})
     target_include_directories("audio_diag_core" PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}/audio_diag")
-    target_link_libraries("audio_diag_core" PUBLIC "tinyalsa" Threads::Threads)
+    target_link_libraries("audio_diag_core" PUBLIC "tinyalsa" Threads::Threads m)
+
+    if(HAS_LOCAL_ORT)
+        target_compile_definitions("audio_diag_core" PUBLIC AUDIO_DIAG_ENABLE_KWS=1)
+        target_include_directories("audio_diag_core" SYSTEM PUBLIC "${ORT_ROOT}/include")
+        target_link_directories("audio_diag_core" PUBLIC "${ORT_ROOT}/lib")
+        target_link_libraries("audio_diag_core" PUBLIC onnxruntime)
+    endif()
 
     add_executable("audio-diag" "audio_diag/audio_diag_main.c")
-    target_link_libraries("audio-diag" PRIVATE "audio_diag_core" "tinyalsa" Threads::Threads)
+    target_link_libraries("audio-diag" PRIVATE "audio_diag_core" "tinyalsa" Threads::Threads m)
+    if(HAS_LOCAL_ORT)
+        set_target_properties("audio-diag" PROPERTIES
+            BUILD_RPATH "${ORT_ROOT}/lib"
+            INSTALL_RPATH "$ORIGIN/../lib:${ORT_ROOT}/lib")
+    endif()
 
     foreach(TGT IN ITEMS audio_diag_core audio-diag)
         target_compile_options("${TGT}" PRIVATE -Wall -Wextra -Wpedantic -Werror)
@@ -100,6 +123,8 @@ if(TINYALSA_BUILD_AUDIO_DIAG)
         elseif(ENABLE_TSAN)
             target_compile_options("${TGT}" PRIVATE -g -O1 -fno-omit-frame-pointer -fsanitize=thread)
             target_link_options("${TGT}" PRIVATE -fsanitize=thread)
+        else()
+            target_compile_options("${TGT}" PRIVATE -O2)
         endif()
     endforeach()
 endif()

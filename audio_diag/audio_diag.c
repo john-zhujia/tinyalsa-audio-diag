@@ -73,6 +73,20 @@ void audio_diag_print_summary(FILE *fp, const audio_diag_report_t *r)
                 "app_queue_drops=%" PRIu64 ", file_write_err=%" PRIu64 " (errno=%d)\n",
             r->device_xruns, r->device_read_errors, r->last_device_errno,
             r->app_dropped_blocks, r->file_write_errors, r->last_file_errno);
+    if (r->kws_enabled) {
+        fprintf(fp, "kws: model=%s, stride=%u ms, repeat=%u, inferences=%" PRIu64
+                    ", hits=%" PRIu64 ", errors=%" PRIu64
+                    ", infer_ms(avg/p95/max)=%.3f/%.3f/%.3f\n",
+                r->kws_model ? r->kws_model : "",
+                r->kws_stride_ms,
+                r->kws_repeat,
+                r->kws_inferences,
+                r->kws_keyword_hits,
+                r->kws_errors,
+                r->kws_avg_infer_ms,
+                r->kws_p95_infer_ms,
+                r->kws_max_infer_ms);
+    }
     fprintf(fp, "===============================\n");
 }
 
@@ -107,7 +121,9 @@ int audio_diag_write_csv(const char *path, const audio_diag_report_t *r, int app
               "input_blocks,input_frames,written_blocks,written_frames,written_bytes,"
               "app_dropped_blocks,app_dropped_frames,discarded_on_abort_blocks,discarded_on_abort_frames,"
               "queue_peak_depth,queue_blocked_pushes,max_write_ms,"
-              "device_xruns,device_read_errors,last_device_errno,file_write_errors,last_file_errno\n",
+              "device_xruns,device_read_errors,last_device_errno,file_write_errors,last_file_errno,"
+              "kws_enabled,kws_model,kws_stride_ms,kws_repeat,kws_inferences,kws_keyword_hits,"
+              "kws_errors,kws_avg_infer_ms,kws_p95_infer_ms,kws_max_infer_ms\n",
               fp);
     }
 
@@ -133,7 +149,7 @@ int audio_diag_write_csv(const char *path, const audio_diag_report_t *r, int app
                 "%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ","
                 "%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ","
                 "%u,%" PRIu64 ",%" PRId64 ","
-                "%" PRIu64 ",%" PRIu64 ",%d,%" PRIu64 ",%d\n",
+                "%" PRIu64 ",%" PRIu64 ",%d,%" PRIu64 ",%d,%d,",
             r->slow_write_ms,
             r->pace_realtime,
             r->input_blocks,
@@ -152,7 +168,18 @@ int audio_diag_write_csv(const char *path, const audio_diag_report_t *r, int app
             r->device_read_errors,
             r->last_device_errno,
             r->file_write_errors,
-            r->last_file_errno);
+            r->last_file_errno,
+            r->kws_enabled ? 1 : 0);
+    write_csv_field(fp, (r->kws_enabled && r->kws_model) ? r->kws_model : "");
+    fprintf(fp, ",%u,%u,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%.3f,%.3f,%.3f\n",
+            r->kws_enabled ? r->kws_stride_ms : 0u,
+            r->kws_enabled ? r->kws_repeat : 0u,
+            r->kws_inferences,
+            r->kws_keyword_hits,
+            r->kws_errors,
+            r->kws_avg_infer_ms,
+            r->kws_p95_infer_ms,
+            r->kws_max_infer_ms);
 
     write_err = ferror(fp);
     if (fclose(fp) != 0 || write_err != 0) {

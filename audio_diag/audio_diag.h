@@ -47,6 +47,18 @@ typedef struct {
 
     /* Consumer latency telemetry */
     int64_t        max_write_ms;
+
+    /* Optional v2 on-device KWS inference telemetry (ONNX Runtime C API) */
+    int            kws_enabled;
+    const char    *kws_model;
+    uint32_t       kws_stride_ms;
+    uint32_t       kws_repeat;
+    uint64_t       kws_inferences;
+    uint64_t       kws_keyword_hits;
+    uint64_t       kws_errors;
+    double         kws_avg_infer_ms;
+    double         kws_p95_infer_ms;
+    double         kws_max_infer_ms;
 } audio_diag_report_t;
 
 /* Prints human-readable diagnostic summary including exact frame conservation check. */

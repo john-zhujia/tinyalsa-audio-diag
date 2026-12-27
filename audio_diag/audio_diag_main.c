@@ -15,6 +15,9 @@
 #include "audio_queue.h"
 #include "audio_source.h"
 #include "wav_writer.h"
+#ifdef AUDIO_DIAG_ENABLE_KWS
+#include "audio_kws.h"
+#endif
 
 static volatile sig_atomic_t g_sigint_received = 0;
 
@@ -61,6 +64,12 @@ typedef struct {
     int                  pace_realtime;
     int                  pace_explicit;
     int                  single_thread;
+    const char          *kws_model;
+    uint32_t             kws_stride_ms;
+    float                kws_threshold;
+    uint32_t             kws_threads;
+    uint32_t             kws_repeat;
+    int                  kws_verbose;
 } cli_config_t;
 
 typedef struct {
@@ -68,6 +77,10 @@ typedef struct {
     audio_source_t      src;
     wav_writer_t        wav;
     audio_queue_t       queue;
+#ifdef AUDIO_DIAG_ENABLE_KWS
+    audio_kws_t        *kws;
+#endif
+    int64_t             t_start_ms;
 
     pthread_mutex_t     state_mutex;
     int                 consumer_aborted;
@@ -254,6 +267,13 @@ static void *consumer_thread_fn(void *arg)
             slow_write_sleep_interruptible(ctx->cfg->slow_write_ms);
         }
 
+#ifdef AUDIO_DIAG_ENABLE_KWS
+        if (ctx->kws != NULL && g_sigint_received == 0) {
+            (void)audio_kws_feed_pcm(ctx->kws, blk->data, blk->frames,
+                                     monotonic_now_ms() - ctx->t_start_ms);
+        }
+#endif
+
         if (ctx->cfg->fail_write_after > 0u &&
             ctx->cons_written_blocks >= (uint64_t)ctx->cfg->fail_write_after) {
             wrc = -1;
@@ -345,6 +365,13 @@ static int run_single_thread(app_ctx_t *ctx)
             slow_write_sleep_interruptible(ctx->cfg->slow_write_ms);
         }
 
+#ifdef AUDIO_DIAG_ENABLE_KWS
+        if (ctx->kws != NULL && g_sigint_received == 0) {
+            (void)audio_kws_feed_pcm(ctx->kws, buf, got_frames,
+                                     monotonic_now_ms() - ctx->t_start_ms);
+        }
+#endif
+
         if (ctx->cfg->fail_write_after > 0u &&
             ctx->cons_written_blocks >= (uint64_t)ctx->cfg->fail_write_after) {
             wrc = -1;
@@ -409,6 +436,14 @@ static void print_usage(const char *prog)
         "  --slow-write-ms <ms>         Inject per-block consumer write delay in ms (default: 0)\n"
         "  --fail-write-after <blocks>  Simulate disk write error (ENOSPC) after N blocks\n"
         "\n"
+        "On-device KWS inference (v2, ONNX Runtime C API):\n"
+        "  --kws-model <path.onnx>      Enable DS-CNN KWS inference in consumer thread\n"
+        "  --kws-stride-ms <ms>         Sliding-window stride in ms, 20..1000 (default: 200)\n"
+        "  --kws-threshold <0..1>       Keyword hit probability threshold (default: 0.70)\n"
+        "  --kws-threads <1..8>         ONNX Runtime intra-op CPU threads (default: 1)\n"
+        "  --kws-repeat <1..100>        Repeat inference N times per window for load stress (default: 1)\n"
+        "  --kws-verbose                Print every KWS window prediction and latency\n"
+        "\n"
         "Reporting:\n"
         "  --csv <path>                 Write CSV diagnostic report to path\n"
         "  --csv-append                 Append row to existing CSV instead of overwriting\n"
@@ -448,6 +483,10 @@ static int parse_cli(int argc, char **argv, cli_config_t *cfg)
     cfg->fmt.period_count = 4u;
     cfg->queue_capacity = 8u;
     cfg->full_policy = QUEUE_FULL_DROP_NEWEST;
+    cfg->kws_stride_ms = 200u;
+    cfg->kws_threshold = 0.70f;
+    cfg->kws_threads = 1u;
+    cfg->kws_repeat = 1u;
 
     for (i = 1; i < argc; i++) {
         const char *arg = argv[i];
@@ -563,6 +602,39 @@ static int parse_cli(int argc, char **argv, cli_config_t *cfg)
             cfg->pace_explicit = 1;
         } else if (strcmp(arg, "--single-thread") == 0) {
             cfg->single_thread = 1;
+        } else if (strcmp(arg, "--kws-model") == 0) {
+            if (next == NULL || next[0] == '\0') {
+                fprintf(stderr, "ERROR: --kws-model requires an ONNX file path\n");
+                return -1;
+            }
+            cfg->kws_model = next;
+            i++;
+        } else if (strcmp(arg, "--kws-stride-ms") == 0) {
+            if (parse_u32(arg, next, 20u, 1000u, &cfg->kws_stride_ms) != 0) return -1;
+            i++;
+        } else if (strcmp(arg, "--kws-threads") == 0) {
+            if (parse_u32(arg, next, 1u, 8u, &cfg->kws_threads) != 0) return -1;
+            i++;
+        } else if (strcmp(arg, "--kws-repeat") == 0) {
+            if (parse_u32(arg, next, 1u, 100u, &cfg->kws_repeat) != 0) return -1;
+            i++;
+        } else if (strcmp(arg, "--kws-threshold") == 0) {
+            char *endptr = NULL;
+            double v;
+            if (next == NULL || next[0] == '\0') {
+                fprintf(stderr, "ERROR: --kws-threshold requires a float in [0, 1]\n");
+                return -1;
+            }
+            errno = 0;
+            v = strtod(next, &endptr);
+            if (errno != 0 || endptr == next || *endptr != '\0' || v < 0.0 || v > 1.0) {
+                fprintf(stderr, "ERROR: invalid --kws-threshold '%s'\n", next);
+                return -1;
+            }
+            cfg->kws_threshold = (float)v;
+            i++;
+        } else if (strcmp(arg, "--kws-verbose") == 0) {
+            cfg->kws_verbose = 1;
         } else {
             fprintf(stderr, "ERROR: unknown option '%s'\n", arg);
             return -1;
@@ -637,7 +709,33 @@ int main(int argc, char **argv)
         return 3;
     }
 
+    if (cfg.kws_model != NULL) {
+#ifdef AUDIO_DIAG_ENABLE_KWS
+        char kws_err[256];
+        ctx.kws = audio_kws_create(cfg.kws_model, &cfg.fmt,
+                                   cfg.kws_stride_ms, cfg.kws_threshold,
+                                   cfg.kws_threads, cfg.kws_repeat,
+                                   cfg.kws_verbose,
+                                   kws_err, sizeof(kws_err));
+        if (ctx.kws == NULL) {
+            fprintf(stderr, "ERROR: failed to init KWS engine ('%s'): %s\n",
+                    cfg.kws_model, kws_err);
+            wav_writer_close(&ctx.wav);
+            audio_source_close(&ctx.src);
+            pthread_mutex_destroy(&ctx.state_mutex);
+            return 1;
+        }
+#else
+        fprintf(stderr, "ERROR: this build was compiled without ONNX Runtime KWS support\n");
+        wav_writer_close(&ctx.wav);
+        audio_source_close(&ctx.src);
+        pthread_mutex_destroy(&ctx.state_mutex);
+        return 1;
+#endif
+    }
+
     t_start = monotonic_now_ms();
+    ctx.t_start_ms = t_start;
     memset(&qstats, 0, sizeof(qstats));
 
     if (cfg.single_thread) {
@@ -650,6 +748,9 @@ int main(int argc, char **argv)
         if (audio_queue_init(&ctx.queue, cfg.queue_capacity, blk_bytes, cfg.full_policy) != 0) {
             fprintf(stderr, "ERROR: failed to initialize audio queue (cap=%u, blk=%u B)\n",
                     cfg.queue_capacity, blk_bytes);
+#ifdef AUDIO_DIAG_ENABLE_KWS
+            audio_kws_destroy(ctx.kws);
+#endif
             wav_writer_close(&ctx.wav);
             audio_source_close(&ctx.src);
             pthread_mutex_destroy(&ctx.state_mutex);
@@ -659,6 +760,9 @@ int main(int argc, char **argv)
         if (pthread_create(&cons_tid, NULL, consumer_thread_fn, &ctx) != 0) {
             fprintf(stderr, "ERROR: failed to create consumer thread\n");
             audio_queue_destroy(&ctx.queue);
+#ifdef AUDIO_DIAG_ENABLE_KWS
+            audio_kws_destroy(ctx.kws);
+#endif
             wav_writer_close(&ctx.wav);
             audio_source_close(&ctx.src);
             pthread_mutex_destroy(&ctx.state_mutex);
@@ -669,6 +773,9 @@ int main(int argc, char **argv)
             audio_queue_abort(&ctx.queue);
             pthread_join(cons_tid, NULL);
             audio_queue_destroy(&ctx.queue);
+#ifdef AUDIO_DIAG_ENABLE_KWS
+            audio_kws_destroy(ctx.kws);
+#endif
             audio_source_close(&ctx.src);
             pthread_mutex_destroy(&ctx.state_mutex);
             return 1;
@@ -717,6 +824,25 @@ int main(int argc, char **argv)
     report.file_write_errors = ctx.cons_file_errors;
     report.last_file_errno = ctx.cons_last_file_errno;
     report.max_write_ms = ctx.cons_max_write_ms;
+
+#ifdef AUDIO_DIAG_ENABLE_KWS
+    if (ctx.kws != NULL) {
+        audio_kws_stats_t kst;
+        audio_kws_get_stats(ctx.kws, &kst);
+        report.kws_enabled = 1;
+        report.kws_model = cfg.kws_model;
+        report.kws_stride_ms = cfg.kws_stride_ms;
+        report.kws_repeat = cfg.kws_repeat;
+        report.kws_inferences = kst.inferences;
+        report.kws_keyword_hits = kst.keyword_hits;
+        report.kws_errors = kst.errors;
+        report.kws_avg_infer_ms = kst.avg_infer_ms;
+        report.kws_p95_infer_ms = kst.p95_infer_ms;
+        report.kws_max_infer_ms = kst.max_infer_ms;
+        audio_kws_destroy(ctx.kws);
+        ctx.kws = NULL;
+    }
+#endif
 
     if (ctx.cons_file_errors > 0u) {
         report.exit_reason = "write_error";
