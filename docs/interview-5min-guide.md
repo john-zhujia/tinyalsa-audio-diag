@@ -1,0 +1,189 @@
+# 项目二精学手册：核心原理、避坑点与 5 分钟面试讲解定稿
+
+> **适用对象**：配合 [audio_diag README](../README-audio-diag.md) 与源码使用，帮助你快速吃透 **Linux 音频采集与异常诊断工具（基于 TinyALSA）** 的底层原理、多线程设计取舍与面试高频追问。
+
+---
+
+## 一、先看懂项目全貌（1 张架构图 + 5 个核心文件）
+
+项目基于上游 [`tinyalsa/tinyalsa`](https://github.com/tinyalsa/tinyalsa)（固定基线 commit `0310596`，BSD-3-Clause 许可证），**保持上游 `libtinyalsa` 与 `tinycap` / `tinyplay` / `tinypcminfo` 100% 原生兼容**，在独立目录 `audio_diag/` 下用严格 ISO C99 + POSIX.1-2008（`-Wall -Wextra -Wpedantic -Werror`）实现了完整的双线程采集与异常诊断工具 `audio-diag`：
+
+```text
+    ┌──────────────────────┐       ┌──────────────────────────┐
+    │ 真实 ALSA 硬件后端    │       │ 固定 PCM 文件后端         │
+    │ hw:1,0 (ALC257)      │       │ (--pace-realtime 单调节拍)│
+    └──────────┬───────────┘       └────────────┬─────────────┘
+               └──────────────┬─────────────────┘
+                              ▼ audio_source.c (统一输入抽象，隔离设备层错误/XRUN)
+                ┌─────────────────────────────┐
+                │   Producer 采集线程          │
+                │  acquire() → read → push()  │
+                └──────────────┬──────────────┘
+                               │ 零拷贝对象池指针移交 (pool_size = capacity + 2)
+                               ▼ audio_queue.c (mutex + 2x CLOCK_MONOTONIC condvar)
+                ┌─────────────────────────────┐
+                │   固定容量有界队列           │
+                │  drop-newest / drop-oldest  │
+                │  / block  (应用层丢块计数)   │
+                └──────────────┬──────────────┘
+                               ▼
+                ┌─────────────────────────────┐
+                │   Consumer 写盘线程          │
+                │  pop() → [慢写入注入] →      │
+                │  wav_writer_write() →       │
+                │  release() / abort()        │
+                └──────────────┬──────────────┘
+                               ▼
+       ┌───────────────────────┴───────────────────────┐
+       ▼                                               ▼
+  wav_writer.c (44B显式小端WAV头回填)      audio_diag.c (三层错误分类 + CSV 报告)
+```
+
+### 按这个顺序读源码（核心自研 C 代码约 950 行，1 小时读通）
+
+| 阅读顺序 | 文件 | 重点看什么 |
+| --- | --- | --- |
+| 1 | `audio_diag/audio_format.h` + `audio_diag/wav_writer.c` | 采样率/声道/位深/帧字节换算、44 字节 RIFF/WAVE 显式小端打包与关闭时头部回填 |
+| 2 | `audio_diag/audio_source.h` + `audio_diag/audio_source.c` | ALSA（`PCM_NORESTART` + `pcm_wait` + `-EPIPE` XRUN 显式恢复）与 PCM 文件实时节拍后端如何共享同一接口 |
+| 3 | `audio_diag/audio_queue.h` + `audio_diag/audio_queue.c` | `capacity + 2` 预分配块池所有权流转、3 种满队列策略、`CLOCK_MONOTONIC` 条件变量、`close` vs `abort` |
+| 4 | `audio_diag/audio_diag_main.c` | 生产/消费双线程协作、单线程基线对照、慢写入与 `ENOSPC` 故障注入、`SIGINT` 有界退出、`join` 顺序 |
+| 5 | `audio_diag/audio_diag.c` + `audio_diag/tests/run_regression.py` | 3 层错误隔离口径、帧数守恒校验、多行 `--csv-append` 对比报告与 9 阶段自动化回归 |
+
+---
+
+## 二、面试必考的 10 个核心原理与避坑点（逐条吃透）
+
+### 坑点 1：PCM / WAV 的核心概念与字节换算（必背公式）
+- **样本（Sample）**：单个声道的一次量化采样值（如 `S16_LE` = 2 字节、`S32_LE` = 4 字节）。
+- **帧（Frame）**：同一采样时刻**所有声道**的样本集合。
+  - `bytes_per_frame (block_align) = channels × (bits_per_sample / 8)`
+  - 例：`48000 Hz / 2 ch / 16-bit` → `1 frame = 4 B`，`byte_rate = 48000 × 4 = 192,000 B/s`，`1024 frames = 4096 B ≈ 21.33 ms`。
+- **WAV 头写法**：标准 PCM WAV 头固定 **44 字节**（小端序）。先占位写入 44 字节，结束时 `fseek(fp, 0, SEEK_SET)` 回填实际 `data_size` 和 `riff_size = data_size + 36`。和项目一一样，我们用 `put_le16/put_le32` **显式逐字节小端打包**，绝不直接 `fwrite(&struct)` 赌编译器对齐。
+
+### 坑点 2：真实 Linux 声卡硬件参数约束与桌面音频共存
+- 本机实测声卡为 `card 1, device 0`（`ALC257 Analog`，`/dev/snd/pcmC1D0c`）。用 `tinypcminfo -D 1 -d 0` 与 `arecord -D hw:1,0 --dump-hw-params` 探查到硬件硬约束：
+  - `CHANNELS`: 仅支持 **`2`（立体声）**（传 `-c 1` 会被内核 `HW_PARAMS` 拒绝）
+  - `FORMAT`: 仅支持 **`S16_LE` / `S32_LE`**
+  - `RATE`: **`[44100, 192000]` Hz**（不原生支持 16000 Hz）
+- **工程纪律**：桌面的 PipeWire 在无应用录音时会自动挂起 ALSA 设备（`/proc/asound/card1/pcm0c/sub0/status` 为 `closed`），登录用户通过 ACL 已有访问权，**不需要盲目 `chmod 777 /dev/snd/*` 或停掉 PipeWire 服务**；同时真实硬件用 `48 kHz / 2 ch / 16-bit` 实测，离线文件后端则支持 `16 kHz / 1 ch` 等任意格式做算法/队列压测。
+
+### 坑点 3：为什么 TinyALSA 必须显式加 `PCM_NORESTART` 和 `pcm_wait()`？
+- 读上游 `src/pcm.c` 的 `pcm_generic_transfer()` 会发现一个极易踩的暗坑：**默认打开 PCM 时遇到 `-EPIPE`（真实 ALSA XRUN），TinyALSA 内部会悄悄 `pcm_prepare()` 然后 `goto again` 吞掉错误**，上层应用完全不知道发生过硬件丢帧！
+- 我们的做法（`audio_source.c`）：
+  1. 以 `PCM_IN | PCM_NORESTART | PCM_MONOTONIC` 打开设备，并先 `pcm_prepare()` + `pcm_start()`；
+  2. 每次读前调 `pcm_wait(pcm, 100)`（100 ms 有界等待），一旦遇到 `-EPIPE`，明确 `device_xruns++` 并手动 `pcm_prepare()` + `pcm_start()` 恢复，遇到 `-ENODEV`（如 USB 麦被拔掉）立即报 `device_read_errors++` 退出，绝不静默吞错，也绝不在异常设备上无限卡死。
+
+### 坑点 4：固定 PCM 文件后端为什么要做 `CLOCK_MONOTONIC` 实时节拍（`--pace-realtime`）？
+- 如果文件后端直接全速 `fread()`，内存页缓存每秒能读几 GB，比真实麦克风快上千倍，此时加 35 ms 慢写入测不出真实队列排队规律。
+- 我们在文件后端用 `clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, ...)`（每 20 ms 切片可被 `SIGINT` 打断）按音频真实速率推送数据块（如 16 kHz 单声道 320 帧 = **精确 20.0 ms/块**），做到**脱离麦克风也能 100% 可复现地压测真实实时带宽下的队列与丢块行为**！
+
+### 坑点 5：固定容量队列的“零拷贝对象池”与所有权不变式（面试最加分！）
+- **痛点**：如果在实时音频采集热路径里每块 `malloc()` / `free()`，既会引发堆碎片和不可预测延迟，又容易在异常退出时漏释放。
+- **我们的设计（`audio_queue.c`）**：
+  - 初始化时一次性预分配 **`pool_size = capacity + 2`** 个固定大小 `audio_block_t`：
+    - `capacity` 个：最多同时留在就绪环形队列里的块；
+    - `+ 1` 个：生产者正在采集填充的在途块；
+    - `+ 1` 个：消费者正在写盘的在途块。
+  - **数学不变式**：只要生产者和消费者各自最多持有 1 块，生产者调 `audio_queue_acquire()` 时 `free_count >= (capacity + 2) - capacity - 1 = 1` **恒成立**，因此获取空闲块 $O(1)$ 且永不阻塞、永不返回 `NULL`！
+  - **严格单所有权流转**：`FREE_POOL → PRODUCER (acquire) → READY_QUEUE (push) → CONSUMER (pop) → FREE_POOL (release)`。热路径 **0 次 `malloc`、0 次音频载荷 `memcpy`**，且互斥锁内**绝对不做 `pcm_readi()`、`fwrite()` 或慢写入休眠**。
+
+### 坑点 6：3 种满队列策略与慢写入压测结论（为什么不是“只增大缓存”？）
+固定 30 块（每块 20 ms，共 600 ms 实时音频），消费者注入 `--slow-write-ms 35`（写速慢于采速 1.75×），实测 CSV 对比：
+
+| 满队列策略 | 队列容量 `cap` | 输入块 | 写入块 | 应用丢块 | 阻塞次数 | 适用场景 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `drop-newest` | `2` | 30 | 19 | **11** | 0 | 硬实时采集，绝不阻塞采集线程（保时间基准与防 ALSA XRUN） |
+| `drop-newest` | `8` | 30 | 25 | **5** | 0 | 吸收短时抖动，突发超过容量后丢弃新块 |
+| `drop-newest` | `32` | 30 | 30 | **0** | 0 | 仅当总突发时长 ≤ 队列缓冲余量时能 0 丢块 |
+| `drop-oldest` | `4` | 30 | 21 | **9** | 0 | 语音唤醒/实时监控，淘汰最旧积压块、优先保**最新**音频 |
+| `block` | `4` | 30 | 30 | **0** | **20** | 离线文件无损批处理（绝不能用于硬实时声卡，否则会把反压传导给 ALSA 触发内核 XRUN！） |
+
+- **面试金句**：“**增大缓存只能吸收短时突发抖动（burst），无法解决持续性消费慢于生产（steady-state overload）的问题**——持续过载下无论缓存多大终究会满，而且过大缓存还会拉高端到端延迟。因此必须配合明确的满队列策略、队列水位监控（`peak_depth`）和分层告警。”
+
+### 坑点 7：三层错误严格隔离 + 帧数守恒校验（D27 硬要求）
+我们在 `audio_diag.c` 与 CSV 报告中把错误按物理/软件归属严格拆成 3 列，绝不混为一谈：
+1. **设备输入层**：`device_xruns`（**仅**真实 ALSA `-EPIPE` 内核溢出）、`device_read_errors`、`last_device_errno`
+2. **应用队列层**：`app_dropped_blocks`、`app_dropped_frames`（**严禁称为 ALSA XRUN！**在真实 `hw:1,0` + 45 ms 慢写入压测中，因为生产者采用 `drop-newest` 持续抽干 ALSA 缓冲，实测出现 **`app_dropped_blocks > 0` 而 `device_xruns == 0`**，直观证明两层完全解耦！）
+3. **文件写入层**：`file_write_errors`、`last_file_errno`（如模拟磁盘满 `ENOSPC=28`）
+
+同时强制核验**帧数守恒公式**：
+$$\text{input\_frames} = \text{written\_frames} + \text{app\_dropped\_frames} + \text{discarded\_on\_abort\_frames}$$
+正常结束、丢块、Ctrl+C 中止、甚至中途磁盘写满中止，全链路精确到**单帧平衡**！
+
+### 坑点 8：双线程优雅关闭（`close`）vs 异常急停（`abort`）与 `CLOCK_MONOTONIC` 条件变量
+- **正常结束 / EOF / 时长到达 / `SIGINT`**：生产者退出循环后调用 `audio_queue_close(&q)`（置 `closed = 1`，广播 `not_empty` & `not_full`）；消费者继续把队列里**剩余的已采集块全部排空写盘**，直到 `count == 0 && closed` 才退出，随后写回精确 WAV 头。
+- **消费者写盘失败（如 `ENOSPC`）**：消费者立刻记错、标 `consumer_aborted = 1` 并调用 `audio_queue_abort(&q)`（清空队列剩余块并计入 `discarded_on_abort`，同时广播 **`not_empty` 和 `not_full`**）。即使生产者此时卡在 `QUEUE_FULL_BLOCK` 的 `cond_wait` 里，也能毫秒级立刻唤醒退出，绝不死锁！
+- **固定 `join` 顺序**：主线程固定先 `pthread_join(prod_tid)`、再 `pthread_join(cons_tid)`，最后 `audio_queue_destroy()`、`audio_source_close()`，彻底杜绝释放正在被另一线程使用的队列/锁。
+- **为什么给条件变量设 `pthread_condattr_setclock(&attr, CLOCK_MONOTONIC)`？** 默认 `pthread_cond_timedwait` 使用 `CLOCK_REALTIME`，系统 NTP 校时会导致超时漂移或卡死；绑定 `CLOCK_MONOTONIC` 后与整个系统时钟体系完全统一。
+
+### 坑点 9：为什么 `SIGINT` 下即使正在 1500 ms 慢写入 + `block` 满队列也能 21 ms 退出？
+- 信号处理函数里不能调 `pthread_cond_broadcast()`（非异步信号安全），只递增 `volatile sig_atomic_t g_sigint_received`。
+- 三个阻塞点全部采用**有界切片等待**：
+  1. 队列 `cond_timedwait` 每 50 ms 检查一次 `stop_fn`；
+  2. ALSA `pcm_wait` 每 100 ms 超时检查一次 `stop_fn`；
+  3. 文件节拍和慢写入休眠按 20 ms 切片检查 `g_sigint_received`（且 `SIGINT` 触发后的排空阶段跳过人为慢写入延时，既不丢已入队音频，又保证瞬间退出）。
+- 实测在 `--slow-write-ms 1500 --full-policy block` 极端阻塞下发 `SIGINT`，仅用 **21 ms** 退出，WAV 头长度与实际写入帧数完全一致，ASan/LSan **0 泄漏**！
+
+### 坑点 10：ASan + UBSan + ThreadSanitizer（TSan）三联验证与真实踩坑
+- 本项目在 `CMakeLists.txt` 里同时提供 `-DENABLE_SANITIZERS=ON`（ASan+UBSan）和 `-DENABLE_TSAN=ON`（TSan），所有单测与核心场景（包括并发 `block` 满队列与中途 `ENOSPC` 急停唤醒）全部在 **TSan 零数据竞争**下跑通。
+- **真实环境踩坑复盘**：Ubuntu 24.04（Linux 6.8+ 内核，高熵 32-bit ASLR）下直接运行 GCC 13 编译的 TSan 程序会触发 `FATAL: ThreadSanitizer: unexpected memory mapping`。解决方案是执行 TSan 二进制时前加 `setarch $(uname -m) -R` 仅对当前子进程关闭 ASLR，**无需改系统全局 `sysctl`**，这是非常真实的 Linux 工程排错经历。
+
+---
+
+## 三、5 分钟项目讲解定稿（面试直接按此结构讲）
+
+1. **背景与定位（30 秒）**
+   > “为了解决嵌入式 Linux 音频采集链路里‘写盘抖动引发丢音、难区分内核 XRUN 与应用丢块、以及异常退出容易挂死或写坏 WAV 头’的问题，我基于开源 `TinyALSA` 开发了一个双线程音频采集与异常诊断工具 `audio-diag`，在保持上游库与工具原生兼容的前提下，完整覆盖了真实声卡采集、确定性文件回放、有界双线程队列、慢写入故障注入和 CSV 诊断报告。”
+
+2. **总体架构与解耦设计（45 秒）**
+   > “我把程序拆成 4 个高内聚纯 C99 模块：
+   > - `audio_source` 统一封装真实 TinyALSA 硬件和固定 PCM 文件两个后端，让真机采集和离线回归完全共用下游链路；
+   > - `audio_queue` 是基于 `pthread_mutex` 和 `CLOCK_MONOTONIC` 条件变量的固定容量有界队列，采用预分配对象池实现热路径零拷贝、零 `malloc`；
+   > - `wav_writer` 显式按小端打包 44 字节 WAV 头并在退出时精确回填长度；
+   > - `audio_diag` 汇总设备/队列/文件三层错误并导出可追加的 CSV 诊断报告。”
+
+3. **重点讲 4 个工程亮点（2 分 30 秒）**
+   - **亮点 1（`capacity + 2` 零拷贝块池与清晰所有权）**：“初始化时一次性分配 `capacity + 2` 个固定块——队列里最多 `capacity` 块、生产者 1 块、消费者 1 块，数学上保证生产者取空闲块永远 $O(1)$ 不阻塞。块的所有权严格按 `空闲池 → 生产者 → 队列 → 消费者 → 空闲池` 单向流转，采集和写盘全程都在锁外执行。”
+   - **亮点 2（3 种满队列策略 + 慢写入压测）**：“实现了 `drop-newest`、`drop-oldest` 和 `block` 三种策略。通过文件后端的 `CLOCK_MONOTONIC` 实时节拍（20 ms/块）配合 35 ms 慢写入压测，在 `cap=2 / 8 / 32` 下分别观测到 11 块、5 块、0 块丢弃，验证了增大缓存只能抗短时突发、不能根治持续过载。”
+   - **亮点 3（严格区分真实 ALSA XRUN 与应用丢块）**：“研读 TinyALSA 源码发现默认打开会悄悄重启吞掉 `-EPIPE`，所以我显式加 `PCM_NORESTART` 捕获真实内核溢出并单独计为 `device_xruns`，绝不把应用队列丢块混称为 ALSA XRUN。在本机真实声卡 `hw:1,0 (ALC257 Analog)` 上跑 45 ms 慢写入压测时，实测应用丢块发生而 `device_xruns == 0`，证明双线程队列成功保护了 ALSA 硬件采集层；且全链路满足 `输入帧 == 写入帧 + 应用丢帧 + 中止丢弃帧` 精确守恒。”
+   - **亮点 4（有界退出与 TSan/ASan 验证）**：“针对 `SIGINT` 和中途磁盘写满（`ENOSPC`），队列提供了 `close`（正常排空）和 `abort`（立即广播唤醒阻塞中的生产者）两种收口，配合 `CLOCK_MONOTONIC` 有界 `timedwait` 和 20 ms 切片休眠。实测在 1500 ms 慢写入且队列 `block` 满载下发 `SIGINT`，**21 ms** 内即完成安全退出并回填合法 WAV 头。整套代码在 `-Wall -Wextra -Wpedantic -Werror`、ASan+UBSan 和 ThreadSanitizer 下零警告、零泄漏、零数据竞争。”
+
+4. **真实硬件与回归证据（45 秒）**
+   > “我用 `tests/run_regression.py` 固化了 9 阶段自动化回归：验证了单线程与双线程输出 WAV 的 SHA-256 逐比特一致、慢写入多容量扫描 CSV、非法参数/无效设备/中途 `ENOSPC` 三层错误隔离、`SIGINT` 21 ms 退出，以及本机真实声卡 `hw:1,0`（48 kHz / 2 ch / 16-bit）单双线程精确录满 48,000 帧并由 `tinywavinfo` 校验通过。”
+
+5. **后续扩展方向（30 秒）**
+   > “因为消费线程和采集线程已经完全通过有界队列解耦，后续如果要在消费侧接入端侧轻量音频处理（比如 RMS/静音检测或 ONNX Runtime C API 关键词唤醒 KWS），可以直接复用同一套队列水位与 CSV 延迟诊断框架评估推理耗时对丢块率的影响。”
+
+---
+
+## 四、面试官高频追问 & 标准答法（10 题）
+
+1. **Q：为什么用 `pthread_mutex + condvar` 而不用无锁环形队列（Lock-Free SPSC）？**
+   - **答**：本项目消费者在空闲时需要**阻塞等待**（不空转吃 CPU），且支持 `block` 满队列背压和异常 `abort` 唤醒，条件变量天然支持阻塞与唤醒语义；同时因为音频块是 4 KB（21 ms/块，每秒仅 ~47 次锁操作），互斥锁竞争开销几乎为零，代码可读性和 TSan 可验证性远高于手写内存序无锁队列。只有在微秒级高频（数十万次/秒）且不允许系统调用的场景下才优先用无锁 SPSC。
+
+2. **Q：为什么条件变量一定要用 `while` 检查条件，而不能用 `if`？**
+   - **答**：POSIX 允许条件变量出现**虚假唤醒（Spurious Wakeup）**，而且我们使用了有界 `pthread_cond_timedwait`（超时返回 `ETIMEDOUT` 时条件可能仍不满足），以及广播唤醒时多个等待条件变化。用 `while (q->count == 0 && !q->closed && !q->aborted)` 才能保证唤醒后不变量一定成立。
+
+3. **Q：生产者在 `QUEUE_FULL_BLOCK` 阻塞着，这时消费者写盘 `ENOSPC` 失败退出了，会不会死锁？**
+   - **答**：不会。消费者遇到写盘错误后立刻置 `consumer_aborted = 1` 并调用 `audio_queue_abort(&q)`，在锁内设 `q->aborted = 1`、回收队列剩余块计入 `discarded_on_abort`、然后调用 **`pthread_cond_broadcast(&q->not_full)`**。生产者立刻被唤醒拿到 `AUDIO_Q_ABORTED` 退出，我们的自动化回归第 5 阶段专门用 `--fail-write-after 5 --full-policy block` 在 ASan 和 TSan 下实测验证了这一路径。
+
+4. **Q：你们说“应用队列丢块不等于 ALSA XRUN”，两者本质区别是什么？**
+   - **答**：**ALSA XRUN（Overrun）**发生在**内核 DMA 环形缓冲区**——应用程序来不及调 `pcm_readi()` 读走数据，导致声卡硬件 DMA 覆写了未读数据，驱动返回 `-EPIPE`；而**应用队列丢块**发生在**用户态采集线程和写盘线程之间**——采集线程已经按时从内核读出了数据（所以内核没 XRUN），但写盘线程太慢导致用户态队列满，应用主动按策略丢弃。把两者分开计数才能准确定位瓶颈在驱动调度还是落盘 I/O。
+
+5. **Q：如果采集过程中用户直接 `kill -9` 或掉电，WAV 头岂不是 `data_size = 0`？怎么改进？**
+   - **答**：是的，`SIGKILL` 无法捕获，最后一次 `fseek(0)` 回填来不及执行。工业上常见两种改进：① 定期（比如每秒）回填一次 WAV 头并 `fflush`/`fdatasync`；② 原始流先写无头 `.pcm` 或分段滚存切片（每 N 秒一个文件），事后按文件实际字节数封装 WAV，减少单次掉电损失。
+
+6. **Q：`tinycap` 每次读 `pcm_get_buffer_size()`（4 个 period = 4096 帧），为什么你改成每次读 1 个 `period_frames`（1024 帧）？**
+   - **答**：单次读整个缓冲会带来 4 倍的采集延迟（85 ms vs 21 ms），更容易触发 XRUN，且 `SIGINT` 响应和指定时长裁剪粒度变粗。按单个 `period_size` 读既匹配 ALSA 硬件中断周期，又能精确停在 `--duration-ms` 目标帧数。
+
+7. **Q：为什么 `pthread_join` 的顺序必须是先 `producer` 后 `consumer`？反过来会怎样？**
+   - **答**：其实两者最终都会退出，但语义上生产者是“源头”，生产者退出并调用 `audio_queue_close()` 才是消费者排空退出的触发条件；先 `join` 生产者再 `join` 消费者，逻辑上与数据流关闭顺序严格一致，也便于排障时第一时间判断是采集端卡住还是写盘端卡住。
+
+8. **Q：在信号处理函数里改 `volatile sig_atomic_t`，TSan 会不会报数据竞争？**
+   - **答**：我们做了明确隔离：线程间状态同步（如 `consumer_aborted` 和所有队列计数）全部走 `pthread_mutex_t` 保护，绝不裸读普通全局 `int`；`g_sigint_received` 仅用于异步信号通知，类型为 C 标准规定的 `volatile sig_atomic_t`，经 TSan 实测零告警。
+
+9. **Q：为什么真实声卡 `hw:1,0` 不能直接录 16 kHz 单声道？如果业务模型（比如 KWS 唤醒）要求 16 kHz 单声道怎么办？**
+   - **答**：`hw:1,0` 直连 HDA-Intel/ALC257 硬件 Codec，驱动只暴露硬件时钟支持的 `44.1k~192k Hz` 立体声，不经过 ALSA `plug` 重采样插件。若下游算法需要 16 kHz 单声道，可在应用消费侧做“立体声下混单声道（取左声道或 `(L+R)/2`）+ 3:1 抽取滤波（48 kHz → 16 kHz）”即可，既保持硬件稳定采集又满足模型输入格式。
+
+10. **Q：如何把你们的 `audio-diag` 扩展成端侧实时语音检测（VAD/KWS）？**
+    - **答**：只需要在消费者线程拿到 `blk` 后，在写盘之前/之余插入推理回调（按 16 kHz 滑动窗拼帧送入 ONNX Runtime C API），利用现有的 `max_write_ms`、`queue_peak_depth`、`app_dropped_blocks` 和 `--csv-append` 就能直接量化出 FP32 vs INT8 模型在不同队列容量下的单帧推理耗时与丢块率拐点。
