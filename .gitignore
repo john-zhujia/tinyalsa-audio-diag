@@ -2,6 +2,10 @@
 /doxygen/man
 
 /build
+/build-asan
+/build-tsan
+__pycache__/
+*.pyc
 
 *.o
 *.so

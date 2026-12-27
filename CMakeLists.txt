@@ -15,6 +15,9 @@ option(BUILD_SHARED_LIBS "Build shared libraries" ON)
 option(TINYALSA_USES_PLUGINS "Whether or not to build with plugin support" ON)
 option(TINYALSA_BUILD_EXAMPLES "Build examples" ON)
 option(TINYALSA_BUILD_UTILS "Build utility tools" ON)
+option(TINYALSA_BUILD_AUDIO_DIAG "Build audio-diag diagnostic tool" ON)
+option(ENABLE_SANITIZERS "Build audio-diag with ASan + UBSan" OFF)
+option(ENABLE_TSAN "Build audio-diag with ThreadSanitizer" OFF)
 
 # Library
 add_library("tinyalsa"
@@ -72,6 +75,33 @@ endforeach()
 
 if(TINYALSA_BUILD_UTILS)
     target_link_libraries("tinywavinfo" PRIVATE m)
+endif()
+
+# Custom Project 2: audio-diag (dual-thread capture & anomaly diagnostic tool)
+if(TINYALSA_BUILD_AUDIO_DIAG)
+    find_package(Threads REQUIRED)
+    add_library("audio_diag_core" STATIC
+        "audio_diag/wav_writer.c"
+        "audio_diag/audio_queue.c"
+        "audio_diag/audio_source.c"
+        "audio_diag/audio_diag.c")
+    target_include_directories("audio_diag_core" PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/audio_diag")
+    target_link_libraries("audio_diag_core" PUBLIC "tinyalsa" Threads::Threads)
+
+    add_executable("audio-diag" "audio_diag/audio_diag_main.c")
+    target_link_libraries("audio-diag" PRIVATE "audio_diag_core" "tinyalsa" Threads::Threads)
+
+    foreach(TGT IN ITEMS audio_diag_core audio-diag)
+        target_compile_options("${TGT}" PRIVATE -Wall -Wextra -Wpedantic -Werror)
+        if(ENABLE_SANITIZERS)
+            target_compile_options("${TGT}" PRIVATE -g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined)
+            target_link_options("${TGT}" PRIVATE -fsanitize=address,undefined)
+        elseif(ENABLE_TSAN)
+            target_compile_options("${TGT}" PRIVATE -g -O1 -fno-omit-frame-pointer -fsanitize=thread)
+            target_link_options("${TGT}" PRIVATE -fsanitize=thread)
+        endif()
+    endforeach()
 endif()
 
 # Add C warning flags
