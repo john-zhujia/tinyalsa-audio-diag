@@ -15,7 +15,8 @@
 | **个人新增：双后端输入** | `audio_diag/audio_source.h/.c` | 统一封装 TinyALSA 真机采集（`PCM_NORESTART` 捕获真实 `-EPIPE` XRUN + `pcm_wait` 有界等待）与固定 PCM 文件后端（支持 `CLOCK_MONOTONIC` 实时节拍） |
 | **个人新增：有界线程队列** | `audio_diag/audio_queue.h/.c` | `pthread_mutex` + 2×`CLOCK_MONOTONIC` 条件变量、`capacity + 2` 零拷贝预分配块池、`drop-newest`/`drop-oldest`/`block` 三策略、`close` 排空与 `abort` 急停唤醒 |
 | **个人新增：诊断与主程序** | `audio_diag/audio_diag.h/.c`、`audio_diag/audio_diag_main.c` | 单线程基线与双线程生产/消费协作、慢写入/`ENOSPC` 故障注入、三层错误分类、帧数守恒校验、可追加 CSV 报告、`SIGINT` 有界退出 |
-| **个人新增：构建与回归** | `CMakeLists.txt`（追加 `audio-diag` 目标与 ASan/TSan 选项）、`audio_diag/tests/test_*.c`、`audio_diag/tests/run_regression.py` | 严格 C99 `-Wall -Wextra -Wpedantic -Werror`、ASan+UBSan+TSan 三联单测与 9 阶段自动化回归 |
+| **个人新增：v2 端侧 KWS 推理** | `kws_train/train_dscnn_kws.py`、`audio_diag/kws_mel.h/.c`、`audio_diag/audio_kws.h/.c`、`models/` | Colab T4 训练 12 类 DS-CNN（47,054 参数）+ 静态 INT8(QDQ) 量化、纯 C 512 点基-2 FFT + 40 维 HTK Log-Mel 前端、48k→16k 纯 C 3:1 抽取、ONNX Runtime C API 消费线程集成与 C↔Python 精度/延迟/丢块基准 |
+| **个人新增：构建与回归** | `CMakeLists.txt`（追加 `audio-diag` 目标与 ASan/TSan/ORT 选项）、`audio_diag/tests/test_*.c`、`audio_diag/tests/run_regression.py`、`audio_diag/tests/run_kws_benchmark.py` | 严格 C99 `-Wall -Wextra -Wpedantic -Werror`、ASan+UBSan+TSan 三联单测、9 阶段音频回归与 4 阶段 v2 KWS 精度/延迟回归 |
 
 ---
 
@@ -97,7 +98,59 @@ python3 audio_diag/tests/run_regression.py
 
 ---
 
-## 4. 真实硬件与模拟验证边界声明
+## 4. v2 端侧关键词唤醒（DS-CNN + 静态 INT8 + ONNX Runtime C API）
+
+### 4.1 环境准备（下载预编译 ONNX Runtime C SDK，免 `sudo`）
+
+```bash
+mkdir -p third_party && cd third_party
+curl -fL https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-linux-x64-1.32.0.tgz -o ort.tgz
+tar -xzf ort.tgz && rm -f ort.tgz && mv onnxruntime-linux-x64-1.32.0 onnxruntime
+```
+
+CMake 会自动检测 `third_party/onnxruntime/` 并开启 `AUDIO_DIAG_ENABLE_KWS=1`（通过 `BUILD_RPATH` 自动链接 `libonnxruntime.so`，无需配置 `LD_LIBRARY_PATH`）。
+
+### 4.2 一键运行 v2 KWS 精度对齐 + 延迟/丢块基准 + 真机实测
+
+```bash
+python3 audio_diag/tests/run_kws_benchmark.py
+```
+
+### 4.3 实测模型压缩、精度与实时延迟/丢块对比
+
+**1）Colab T4 训练与静态 INT8 (QDQ) 量化对比（Google Speech Commands v0.02 官方测试集 `N=4,962`，12 类，`47,054` 参数）**：
+
+| 模型 | 测试集准确率 | 体积 | 压缩比 | 纯 C Log-Mel 最大误差 |
+| --- | ---: | ---: | ---: | ---: |
+| **FP32 ONNX** (`models/kws_dscnn_fp32.onnx`) | **95.51%** | 184.67 KB | 1.00× | `≤ 5.9e-5`（4 组真实语音） |
+| **Static INT8 QDQ** (`models/kws_dscnn_int8.onnx`) | **93.87%**（-1.64 pp） | **77.87 KB** | **2.37×** | 4/4 预测类别与 Python 完全一致 |
+
+**2）`audio-diag` 消费线程实测延迟与丢块拐点（单核线程 `-O2`，导出自 `models/kws_benchmark.csv`）**：
+
+| 场景（2.0 s 16 kHz 实时节拍，20 ms/块） | 队列容量 | 队列峰值 | 应用丢块 | 推理次数 | 单次耗时（avg / p95 / max） |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 关闭推理（`off_1x`） | 4 | 1 | 0 | 0 | 0.000 ms |
+| **FP32**（`stride=100ms, 1×`） | 4 | 1 | 0 | 11 | **1.455 / 1.694 / 1.882 ms** |
+| **INT8**（`stride=100ms, 1×`） | 4 | 1 | 0 | 11 | **1.283 / 1.593 / 1.670 ms** |
+| 受限算力压测 **FP32**（`stride=20ms, repeat=65`） | 2 | 2 | **13** | 38 | 28.297 / 28.633 / 28.777 ms |
+| 受限算力压测 **INT8**（`stride=20ms, repeat=65`） | 2 | 2 | **5** | 46 | 22.934 / 23.405 / 23.795 ms |
+| 受限算力压测 **FP32**（`stride=20ms, repeat=65`） | 8 | 8 | **7** | 44 | 28.332 / 28.669 / 29.348 ms |
+| 受限算力压测 **INT8**（`stride=20ms, repeat=65`） | 8 | 7 | **0** | 51 | **22.830 / 23.137 / 23.298 ms** |
+
+**3）真实麦克风 `hw:1,0`（48 kHz 立体声 → 纯 C 3:1 抽取至 16 kHz 单声道 → INT8 DS-CNN）**：
+
+```bash
+./build/audio-diag --backend alsa --card 1 --device 0 \
+  --rate 48000 --channels 2 --bits 16 --duration-ms 3000 \
+  --queue-cap 8 --kws-model models/kws_dscnn_int8.onnx --kws-stride-ms 200 --kws-verbose \
+  --out-wav /tmp/live_kws.wav --csv /tmp/live_kws.csv
+```
+
+实测 1.5 s 真机录满 `72,000` 帧，`device_xruns=0`、`app_dropped=0`，INT8 平均单次耗时 **`1.306 ms`**（最大 `1.516 ms`）。
+
+---
+
+## 5. 真实硬件与模拟验证边界声明
 
 1. **真实 ALSA 硬件实测环境**：本机 `HDA-Intel / ALC257 Analog`（`card 1, device 0`，`/dev/snd/pcmC1D0c`），支持 `S16_LE`/`S32_LE`、固定 `2` 声道、`44100~192000 Hz`。PipeWire 在空闲时自动释放节点，无需修改全局设备权限或停止音频服务。实测单/双线程 1.0 s 采集精确写入 `48000` 帧（`192044 B`），45 ms 慢写入压测实测 `input=38 blks, written=20, app_dropped=18, device_xruns=0`。
 2. **文件后端与模拟回归边界**：固定 PCM 文件后端（含 `--pace-realtime` 实时节拍与 `--fail-write-after` 注入）用于保证慢写入、队列策略、线程竞态与异常退出的 100% 确定性复现，**不替代**真实声卡硬件采集验证，两者在报告与回归脚本中严格分列记录。

@@ -186,4 +186,54 @@ $$\text{input\_frames} = \text{written\_frames} + \text{app\_dropped\_frames} + 
    - **答**：`hw:1,0` 直连 HDA-Intel/ALC257 硬件 Codec，驱动只暴露硬件时钟支持的 `44.1k~192k Hz` 立体声，不经过 ALSA `plug` 重采样插件。若下游算法需要 16 kHz 单声道，可在应用消费侧做“立体声下混单声道（取左声道或 `(L+R)/2`）+ 3:1 抽取滤波（48 kHz → 16 kHz）”即可，既保持硬件稳定采集又满足模型输入格式。
 
 10. **Q：如何把你们的 `audio-diag` 扩展成端侧实时语音检测（VAD/KWS）？**
-    - **答**：只需要在消费者线程拿到 `blk` 后，在写盘之前/之余插入推理回调（按 16 kHz 滑动窗拼帧送入 ONNX Runtime C API），利用现有的 `max_write_ms`、`queue_peak_depth`、`app_dropped_blocks` 和 `--csv-append` 就能直接量化出 FP32 vs INT8 模型在不同队列容量下的单帧推理耗时与丢块率拐点。
+    - **答**：本项目 v2 已经完整落地了这一链路：在消费者线程中以纯 C 实现 `48 kHz → 16 kHz` 抽取、512 点基-2 FFT 与 40 维 HTK Log-Mel 前端，通过 ONNX Runtime C API 运行我们在 Colab 训练并静态 INT8 量化的 12 类 DS-CNN 模型，直接复用现有 CSV 报告量化了 FP32 vs INT8 的耗时与队列丢块拐点。
+
+---
+
+## 五、项目二 v2 进阶精学：DS-CNN + 静态 INT8 + ONNX Runtime C API
+
+> 如果你投递**嵌入式 AI / 端侧部署 / 音频算法工程**岗位，把下面 5 个硬核点融进 5 分钟讲稿（额外补 1 分钟），含金量直接翻倍。
+
+### 1. 端到端链路与为什么这样设计
+```text
+hw:1,0 (48kHz stereo S16_LE) ─▶ 纯C下混+3:1抽取 (audio_kws.c) ─▶ 16kHz 1.0s 环形滑动窗 (16000 floats)
+  ─▶ 纯C 512点基-2 FFT + 40维 HTK Log-Mel (kws_mel.c, [1,1,49,40])
+  ─▶ ONNX Runtime C API (libonnxruntime.so, intra_op_threads=1)
+  ─▶ DS-CNN (47,054 params, 12类) ─▶ Softmax 命中判定 + avg/p95/max ms 写入 CSV
+```
+
+### 2. 必须吃透的 5 个端侧部署工程要点
+
+1. **怎么消灭“Python 训练 vs C 推理特征不一致”（端侧音频第一大坑）？**
+   - 训练端（`kws_train/train_dscnn_kws.py`）和 C 端（`audio_diag/kws_mel.c`）采用**完全一致的显式公式**：无中心填充（`N_FFT=512, HOP=320 → 49 帧`）、周期 Hann 窗、未归一化功率谱 `|rfft|^2`、40 维 HTK 三角梅尔滤波器组（`20..7600 Hz`）、`log(mel + 1e-6)`。
+   - **关键技巧**：把输入特征归一化作为模型首层 `nn.BatchNorm2d(1)` **烘焙进 ONNX 权重**，C 端无需维护额外的外部均值/方差配置文件。
+   - **量化验收证据**：`test_kws_parity.c` 用 Colab 导出的 4 条真实语音测试向量（`yes`/`stop`/`go`/`silence`）逐元素比对 C 与 PyTorch 的 1960 维 Log-Mel，最大绝对误差仅 **`0.000022 ~ 0.000059`**（$< 6 \times 10^{-5}$），FP32 与 INT8 在 C 端预测类别 4/4 全中！
+2. **为什么选 DS-CNN（深度可分离卷积）而不是标准 CNN / Transformer？**
+   - `DepthwiseConv2d(3×3) + PointwiseConv2d(1×1)` 把标准 3×3 卷积的计算量与参数量压缩约 8–9 倍。我们 96 通道 4 层 DS-CNN 仅 **47,054 参数**，在 Google Speech Commands v0.02 官方测试集（`N=4,962`，12 类）上拿到 **95.51%** 测试准确率，且全部是标准 `Conv/ReLU/AvgPool/Gemm` 算子，对 INT8 量化极其友好。
+3. **静态 INT8（QDQ）量化怎么做的？实测体积、精度和提速多少？**
+   - 不是盲目动态量化，而是先 `quant_pre_process` 做图优化/形状推理，再用 12 类分层抽样的 **500 条真实校验集样本**做 **Static INT8 QDQ 校准**（激活 `QUInt8`、权值逐通道 `QInt8`）。
+   - **实测结果**：体积从 **184.67 KB → 77.87 KB（压缩 2.37×）**，测试集准确率 **95.51% → 93.87%（仅降 1.64 pp）**；单核 C 端全链路推理（含 Log-Mel）从 **1.455 ms → 1.283 ms**（纯推理核在压测下从 `0.43 ms → 0.35 ms`，提速约 **19%–24%**）。
+   - **真实排错细节**：量化时观察到 `in_bn.weight` 提示 1D 权值跳过 per-channel 轴；若要进一步把 1.64 pp 精度损失压回 `< 0.3 pp`，下一步方向是做 **QAT（量化感知训练）** 或把 `in_bn` 显式折叠进首层卷积。
+4. **怎么用队列模型量化“推理耗时引发丢块的拐点”？**
+   - 本机 Ryzen 7 5800H 单次推理仅 ~1.3 ms（远低于 20 ms 帧周期），直接 1× 跑都是 0 丢块。为了模拟低算力嵌入式 ARM SoC 的实时约束，我们加了 `--kws-repeat` 负载放大因子（`stride=20ms, repeat=65`）把单次消费耗时推过 20 ms 实时红线：
+     - `cap=2` 时：**FP32（28.3 ms）丢 13 块**，**INT8（22.9 ms）仅丢 5 块**（丢块降 **62%**）；
+     - `cap=8` 时：**FP32（28.3 ms）仍丢 7 块**，而 **INT8（22.8 ms）峰值水位 7/8，直接实现 0 丢块**！
+   - 直观证明了**量化提速 + 合理队列容量**如何把系统从“丢帧不可用”拉回“零丢帧稳定运行”。
+5. **ONNX Runtime C API 集成有哪些嵌入式实战注意事项？**
+   - 明确设置 `SetIntraOpNumThreads(1)` 和 `SetInterOpNumThreads(1)`：避免 ORT 内部再起 16 个线程池与采集/写盘线程抢核导致延迟毛刺；
+   - 预分配 `ring[16000]`、`win_buf[16000]`、`feat_buf[1960]` 复用内存，使用 `CreateTensorWithDataAsOrtValue` 零拷贝包装特征数组；
+   - 每个 `OrtStatus*`（包括 `AllocatorFree` 返回值）和 `OrtValue*` 必须严格释放，经 ASan/LSan 跑完整条 4 秒多关键词流水线验证 **0 字节泄漏**。
+
+### 3. 5 道端侧 AI 部署高频面试追问
+
+1. **Q：为什么用静态量化（Static Quantization）而不用动态量化（Dynamic Quantization）？**
+   - **答**：动态量化只量化权值、激活在运行时动态算 min/max，主要适合 RNN/Transformer 的 `MatMul`，对 CNN 的 `Conv2d` 在 CPU 上收益很小甚至变慢；静态量化通过真实校准集提前确定每层激活的 scale/zero-point，让 `Conv2d` 全程走 INT8 整数 SIMD 指令（x86 VNNI / ARM dotprod）。
+2. **Q：为什么 INT8 在你的模型上只降了 1.64 pp，如果业务要求精度掉点 < 0.5 pp 怎么优化？**
+   - **答**：三步：① 先把校准方式从 `MinMax` 换为 `Entropy`（KL 散度）或 `Percentile` 减少异常值拉大动态范围；② 对敏感首层（如 `in_bn` / 首层 `Conv`）与末尾 `Linear` 分类头做混合精度回退（保留 FP32）；③ 进一步做 3–5 epoch 的 **QAT（Quantization-Aware Training）** 微调模拟伪量化误差。
+3. **Q：你们的 `audio-diag` 为什么把 KWS 推理放在消费者线程，而不是采集线程或单独第 3 个线程？**
+   - **答**：绝不能放采集线程（会直接拖慢 `pcm_readi()` 引发内核 ALSA XRUN）；放在消费者线程可零拷贝复用已出队的音频块并直接观察推理耗时对写盘与队列水位的影响。如果后续写盘和推理都要极低耦合，可以再把消费者拆成“写盘线程 + 推理线程”双消费者（广播引用计数块）。
+4. **Q：48 kHz 降采样到 16 kHz，为什么你们用 3 点均值抽取而不是直接每 3 个点抽 1 个点？**
+   - **答**：直接隔 3 抽 1（无低通滤波）会把 8 kHz～24 kHz 的高频能量混叠（Aliasing）折返进 0～8 kHz 语音频带污染梅尔谱；3 点盒式均值 `[1/3, 1/3, 1/3]` 是一个轻量级 FIR 低通滤波器，零额外乘法开销就能在 16 kHz 奈奎斯特频点附近提供衰减；更高要求时可替换为 15–31 阶窗函数低通 FIR。
+5. **Q：这套 C 代码能直接移植到 ARM Linux 开发板（如树莓派 / RK3566 / i.MX8）吗？**
+   - **答**：可以无缝移植。我们全部使用标准 ISO C99 + POSIX.1-2008 + TinyALSA + ONNX Runtime C API，零 x86 专用指令；只需用交叉编译工具链替换 `third_party/onnxruntime` 为 `linux-aarch64` 版本，CMake 直接编出 `aarch64` 二进制即可运行。
+
