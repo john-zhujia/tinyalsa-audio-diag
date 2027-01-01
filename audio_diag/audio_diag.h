@@ -5,6 +5,10 @@
 #include <stdio.h>
 #include "audio_format.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 typedef struct {
     const char    *backend;        /* "alsa" | "file" */
     const char    *threading_mode; /* "dual-thread" | "single-thread" */
@@ -67,5 +71,9 @@ void audio_diag_print_summary(FILE *fp, const audio_diag_report_t *r);
 /* Writes structured CSV row (writes header automatically if new file or !append).
  * Returns 0 on success, -1 on I/O failure. */
 int audio_diag_write_csv(const char *path, const audio_diag_report_t *r, int append);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* AUDIO_DIAG_H */

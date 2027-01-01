@@ -1,0 +1,37 @@
+name: CI (TinyALSA C99 + C++17 Stream/IPC + ASan/TSan + ARM64 Cross-Compile)
+
+on:
+  push:
+    branches: ["master", "main", "feat/**"]
+  pull_request:
+
+jobs:
+  build-test-arm64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build & ARM64 cross-compile tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake gcc g++ python3 \
+            gcc-aarch64-linux-gnu g++-aarch64-linux-gnu qemu-user
+
+      - name: Standard + ASan/UBSan + TSan build & C++17 unit tests
+        run: |
+          cmake -S . -B build && cmake --build build -j
+          ./build/test_audio_stream_cpp
+          cmake -S . -B build-asan -DENABLE_SANITIZERS=ON && cmake --build build-asan -j
+          ./build-asan/test_audio_stream_cpp
+          cmake -S . -B build-tsan -DENABLE_TSAN=ON && cmake --build build-tsan -j
+          setarch $(uname -m) -R ./build-tsan/test_audio_stream_cpp
+
+      - name: Run v3 UDP streaming & Unix IPC end-to-end regression
+        run: python3 audio_diag/tests/run_v3_stream_regression.py --no-hw
+
+      - name: ARM64 cross-compilation & QEMU unit-test verification
+        run: |
+          cmake -S . -B build-arm64 -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-aarch64.cmake
+          cmake --build build-arm64 -j
+          file build-arm64/libtinyalsa.so build-arm64/audio-diag build-arm64/audio-stream-svc build-arm64/audio-stream-recv
+          qemu-aarch64 -L /usr/aarch64-linux-gnu -E LD_LIBRARY_PATH=build-arm64 ./build-arm64/test_audio_stream_cpp

@@ -1,10 +1,10 @@
-cmake_minimum_required(VERSION 3.1)
+cmake_minimum_required(VERSION 3.10)
 
 execute_process(COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/scripts/version.sh -s print
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
     OUTPUT_VARIABLE TINYALSA_VERSION)
 
-project("TinyALSA" VERSION ${TINYALSA_VERSION} LANGUAGES C)
+project("TinyALSA" VERSION ${TINYALSA_VERSION} LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -16,6 +16,7 @@ option(TINYALSA_USES_PLUGINS "Whether or not to build with plugin support" ON)
 option(TINYALSA_BUILD_EXAMPLES "Build examples" ON)
 option(TINYALSA_BUILD_UTILS "Build utility tools" ON)
 option(TINYALSA_BUILD_AUDIO_DIAG "Build audio-diag diagnostic tool" ON)
+option(TINYALSA_BUILD_CPP_STREAM_SVC "Build v3 C++17 streaming/IPC/profiling service" ON)
 option(AUDIO_DIAG_ENABLE_KWS "Enable ONNX Runtime C API KWS inference in audio-diag" ON)
 option(ENABLE_SANITIZERS "Build audio-diag with ASan + UBSan" OFF)
 option(ENABLE_TSAN "Build audio-diag with ThreadSanitizer" OFF)
@@ -78,7 +79,7 @@ if(TINYALSA_BUILD_UTILS)
     target_link_libraries("tinywavinfo" PRIVATE m)
 endif()
 
-# Custom Project 2: audio-diag (dual-thread capture & anomaly diagnostic tool)
+# Custom Project 2: audio-diag (v1 pure C99 + v2 KWS + v3 C++17 streaming/IPC/profiling)
 if(TINYALSA_BUILD_AUDIO_DIAG)
     find_package(Threads REQUIRED)
     set(AUDIO_DIAG_CORE_SRCS
@@ -88,9 +89,11 @@ if(TINYALSA_BUILD_AUDIO_DIAG)
         "audio_diag/audio_diag.c"
         "audio_diag/kws_mel.c")
 
+    # Auto-detect ONNX Runtime C SDK matching target architecture (skip x86_64 ORT when cross-compiling)
     set(ORT_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/onnxruntime")
     set(HAS_LOCAL_ORT OFF)
-    if(AUDIO_DIAG_ENABLE_KWS AND NOT ENABLE_TSAN AND EXISTS "${ORT_ROOT}/include/onnxruntime_c_api.h")
+    if(AUDIO_DIAG_ENABLE_KWS AND NOT ENABLE_TSAN AND NOT CMAKE_CROSSCOMPILING
+       AND EXISTS "${ORT_ROOT}/include/onnxruntime_c_api.h")
         set(HAS_LOCAL_ORT ON)
         list(APPEND AUDIO_DIAG_CORE_SRCS "audio_diag/audio_kws.c")
     endif()
@@ -115,7 +118,38 @@ if(TINYALSA_BUILD_AUDIO_DIAG)
             INSTALL_RPATH "$ORIGIN/../lib:${ORT_ROOT}/lib")
     endif()
 
-    foreach(TGT IN ITEMS audio_diag_core audio-diag)
+    set(AUDIO_DIAG_ALL_TARGETS audio_diag_core audio-diag)
+
+    # v3 C++17 real-time streaming + IPC event bus + microsecond profiling layer
+    if(TINYALSA_BUILD_CPP_STREAM_SVC)
+        add_library("audio_stream_core" STATIC "audio_diag/cpp/pipeline_sinks.cpp")
+        target_compile_features("audio_stream_core" PUBLIC cxx_std_17)
+        set_target_properties("audio_stream_core" PROPERTIES CXX_EXTENSIONS OFF)
+        target_include_directories("audio_stream_core" PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/audio_diag/cpp")
+        target_link_libraries("audio_stream_core" PUBLIC "audio_diag_core" Threads::Threads)
+
+        add_executable("audio-stream-svc" "audio_diag/cpp/audio_stream_svc_main.cpp")
+        target_link_libraries("audio-stream-svc" PRIVATE "audio_stream_core")
+
+        add_executable("audio-stream-recv" "audio_diag/cpp/audio_stream_recv_main.cpp")
+        target_link_libraries("audio-stream-recv" PRIVATE "audio_stream_core")
+
+        add_executable("test_audio_stream_cpp" "audio_diag/tests/test_audio_stream_cpp.cpp")
+        target_link_libraries("test_audio_stream_cpp" PRIVATE "audio_stream_core")
+
+        if(HAS_LOCAL_ORT)
+            foreach(CPP_BIN IN ITEMS audio-stream-svc audio-stream-recv test_audio_stream_cpp)
+                set_target_properties("${CPP_BIN}" PROPERTIES
+                    BUILD_RPATH "${ORT_ROOT}/lib"
+                    INSTALL_RPATH "$ORIGIN/../lib:${ORT_ROOT}/lib")
+            endforeach()
+        endif()
+
+        list(APPEND AUDIO_DIAG_ALL_TARGETS
+            audio_stream_core audio-stream-svc audio-stream-recv test_audio_stream_cpp)
+    endif()
+
+    foreach(TGT IN LISTS AUDIO_DIAG_ALL_TARGETS)
         target_compile_options("${TGT}" PRIVATE -Wall -Wextra -Wpedantic -Werror)
         if(ENABLE_SANITIZERS)
             target_compile_options("${TGT}" PRIVATE -g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined)

@@ -3,6 +3,10 @@
 
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 typedef struct {
     uint32_t sample_rate;     /* e.g. 16000, 44100, 48000 */
     uint16_t channels;        /* 1..8 */
@@ -43,5 +47,9 @@ static inline int audio_format_validate(const audio_format_t *fmt)
     }
     return 0;
 }
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* AUDIO_FORMAT_H */

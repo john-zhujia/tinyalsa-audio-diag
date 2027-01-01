@@ -6,6 +6,10 @@
 #include "audio_format.h"
 #include "kws_mel.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #define KWS_NUM_CLASSES 12u
 #define KWS_LATENCY_CAP 4096u
 
@@ -66,5 +70,9 @@ int audio_kws_infer_window(audio_kws_t *kws,
 
 /* Copies aggregated inference latency & hit statistics. */
 void audio_kws_get_stats(const audio_kws_t *kws, audio_kws_stats_t *out_stats);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* AUDIO_KWS_H */

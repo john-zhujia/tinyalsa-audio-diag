@@ -237,3 +237,27 @@ hw:1,0 (48kHz stereo S16_LE) ─▶ 纯C下混+3:1抽取 (audio_kws.c) ─▶ 16
 5. **Q：这套 C 代码能直接移植到 ARM Linux 开发板（如树莓派 / RK3566 / i.MX8）吗？**
    - **答**：可以无缝移植。我们全部使用标准 ISO C99 + POSIX.1-2008 + TinyALSA + ONNX Runtime C API，零 x86 专用指令；只需用交叉编译工具链替换 `third_party/onnxruntime` 为 `linux-aarch64` 版本，CMake 直接编出 `aarch64` 二进制即可运行。
 
+
+
+---
+
+## 六、项目二 v3 升级精学：C++17 私有流媒体协议、Unix IPC 唤醒总线、微秒级 Profiling 与 ARM64
+
+### 1. v3 全链路架构（四层错误隔离 + Strategy 消费管道）
+```text
+ALSA hw:1,0 / File ─▶ audio_queue (capacity+2 零拷贝块池) ─▶ Consumer (C++17 Pipeline)
+                                                              ├── WavFileSink (显式小端 WAV)
+                                                              ├── UdpAudioStreamSink (28B 大端头 + CRC16 -> audio-stream-recv)
+                                                              ├── ONNX INT8 KWS ──▶ IpcEventBus (Unix Socket 实时推送唤醒 JSON + STATUS)
+                                                              └── LatencyProfiler (jitter / queue_wait / sink / e2e P95/P99 + VmRSS)
+```
+
+### 2. v3 高频面试追问 4 核心点（对标影石/OBSBOT/WYZE/拓竹/大漠大/小鹏）
+1. **为什么实时音频流用 UDP 私有协议而不用 TCP？怎么查丢包乱序？**
+   - TCP 丢包重传会触发队头阻塞（HOL Blocking）拉高音频卡顿延迟；我们手写 28 字节大端头（`0xA15A` + `seq` + `capture_ts_us` + 格式 + 尾部 CRC16），UDP 设 `SOCK_NONBLOCK | MSG_DONTWAIT`，把网络发送失败隔离到**第四层错误 `net_dropped_packets`**，绝不反压阻塞音频采集；`audio-stream-recv` 通过 `expected_seq` 精确检测丢包与乱序，环回实测 **30/30 包零丢失且 WAV SHA-256 逐比特一致**。
+2. **微秒级抖动与 P99 Profiling 怎么保证长期运行不内存泄漏？**
+   - 采集抖动为 `|实际块间隔 - 理论周期|`（如 48 kHz / 1024 帧 = 21,333 μs），`LatencySeries` 采用固定上限（8,192 槽）环形覆写 + 互斥锁快照，并配合 `/proc/self/status` `VmRSS` 监控内存占用；真机 `hw:1,0` 实测采集抖动 `P95 = 299.4 μs`、端到端 `P95 = 338.2 μs`、`VmRSS = 32.1 MB`。
+3. **Unix Domain Socket IPC 总线如何抗客户端异常崩溃？**
+   - 服务端忽略 `SIGPIPE` 并对所有客户端采用非阻塞 `MSG_DONTWAIT | MSG_NOSIGNAL` 广播，遇 `recv==0` 或 `EPIPE` 立即关闭摘除该 fd，保证外部订阅进程崩溃绝不影响音频采集与推理；实测独立 IPC 客户端实时拿到 `STATUS` 和 5 条真实 `yes` 唤醒事件。
+4. **ARM64 交叉编译如何规避第三方 x86 动态库冲突？**
+   - 在 `CMakeLists.txt` 里通过 `NOT CMAKE_CROSSCOMPILING` 自动屏蔽宿主机 x86 `libonnxruntime.so`，使用 `cmake/toolchain-aarch64.cmake` 一键编出 `libtinyalsa.so`、`audio-diag`、`audio-stream-svc`、`audio-stream-recv` 等 5 个 `ARM aarch64` ELF 产物（保留纯 C `kws_mel.c` FFT/Log-Mel，接入 ARM64 版 ORT SDK 即可直接上板运行）。

@@ -7,6 +7,10 @@
 #include "audio_format.h"
 #include "audio_queue.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 struct pcm;
 
 typedef enum {
@@ -72,5 +76,9 @@ int audio_source_read(audio_source_t *src,
 
 /* Closes ALSA PCM handle or input file safely (idempotent). */
 void audio_source_close(audio_source_t *src);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* AUDIO_SOURCE_H */

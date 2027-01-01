@@ -4,6 +4,10 @@
 #include <pthread.h>
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 typedef enum {
     QUEUE_FULL_DROP_NEWEST = 0, /* Reject incoming block when full (non-blocking producer) */
     QUEUE_FULL_DROP_OLDEST = 1, /* Evict oldest queued block to keep freshest audio */
@@ -114,5 +118,9 @@ void audio_queue_abort(audio_queue_t *q);
 
 /* Thread-safe snapshot of queue statistics. */
 void audio_queue_get_stats(audio_queue_t *q, audio_queue_stats_t *out_stats);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* AUDIO_QUEUE_H */

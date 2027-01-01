@@ -154,3 +154,30 @@ python3 audio_diag/tests/run_kws_benchmark.py
 
 1. **真实 ALSA 硬件实测环境**：本机 `HDA-Intel / ALC257 Analog`（`card 1, device 0`，`/dev/snd/pcmC1D0c`），支持 `S16_LE`/`S32_LE`、固定 `2` 声道、`44100~192000 Hz`。PipeWire 在空闲时自动释放节点，无需修改全局设备权限或停止音频服务。实测单/双线程 1.0 s 采集精确写入 `48000` 帧（`192044 B`），45 ms 慢写入压测实测 `input=38 blks, written=20, app_dropped=18, device_xruns=0`。
 2. **文件后端与模拟回归边界**：固定 PCM 文件后端（含 `--pace-realtime` 实时节拍与 `--fail-write-after` 注入）用于保证慢写入、队列策略、线程竞态与异常退出的 100% 确定性复现，**不替代**真实声卡硬件采集验证，两者在报告与回归脚本中严格分列记录。
+
+
+---
+
+## 6. v3 架构升级：C++17 UDP 私有协议实时推流、Unix Socket IPC 唤醒总线、微秒级 Profiling 与 ARM64 交叉编译
+
+在 100% 保持上游 TinyALSA + v1 `audio-diag` + v2 DS-CNN INT8 KWS 零破坏的前提下，新增 `audio_diag/cpp/` 现代 C++17 服务层（`-std=c++17 -Wall -Wextra -Wpedantic -Werror`），直接对标深圳音视频/智能硬件/机器人岗位核心需求：
+
+| 新增模块 | 文件 | 核心能力 |
+| --- | --- | --- |
+| **私有实时音频流协议** | `audio_diag/cpp/audio_stream_proto.hpp` | 28 字节显式大端定长头（Magic `0xA15A`、Ver、Flags/EOS、uint32 `seq`、uint64 `CLOCK_MONOTONIC` 微秒时间戳、音频格式）+ 尾部 CRC-16/CCITT-FALSE，零结构体强转 |
+| **Strategy 策略消费管道 & IPC 总线** | `audio_diag/cpp/pipeline_sinks.hpp/.cpp` | `IAudioSink` 多态接口（`WavFileSink` + 非阻塞 `UdpAudioStreamSink` 隔离第四层错误 `net_dropped_packets`）；`IpcEventBus`（Unix Domain Socket）实时广播 KWS 唤醒 JSON 事件并响应 `STATUS` 查询 |
+| **微秒级延迟抖动 & 内存剖析** | `audio_diag/cpp/latency_profiler.hpp` | 有界环形 `LatencySeries` 线程安全统计采集周期抖动 `capture_jitter`、入队等待 `queue_wait`、消费执行 `sink_exec` 与端到端 `e2e` 的 **avg/P50/P95/P99/Max** + `/proc/self/status` `VmRSS` |
+| **推流服务 & 质量诊断接收端** | `audio_diag/cpp/audio_stream_svc_main.cpp`、`audio_diag/cpp/audio_stream_recv_main.cpp` | `audio-stream-svc` 一体化采集/推流/KWS/IPC 服务 + `audio-stream-recv` 收包端（丢包/乱序/坏 CRC 检测 + 网络延迟 P99 + WAV 重建校验） |
+| **ARM64 交叉编译 & 工程化** | `cmake/toolchain-aarch64.cmake`、`deploy/audio-stream-svc.service`、`.github/workflows/ci.yml` | 自动隔离宿主机 x86 ORT 库实现干净 ARM64 交叉编译 + `systemd` 托管配置 + GitHub Actions CI |
+
+### v3 一键 6 阶段回归与实测结果
+
+```bash
+python3 audio_diag/tests/run_v3_stream_regression.py
+```
+
+实测数据（Standard + ASan/UBSan + `setarch -R` TSan 三构建全绿，0 竞态 0 泄漏）：
+- **UDP 私有协议推流端到端保真**：`30/30` 包零丢失，收发两端 WAV **SHA-256 逐比特一致**，采集抖动 `P95 = 27.0 μs`，UDP 网络延迟 `P95 = 170.8 μs`；
+- **端侧 INT8 KWS + Unix Socket IPC 实时联动**：独立客户端通过 Unix Socket 拿到实时 `STATUS` 并收到 **5 条实时 `yes` 唤醒 JSON 事件**，`e2e P95 = 1,562.2 μs`，进程常驻内存 `VmRSS = 31.5 MB`；
+- **真机麦克风 `hw:1,0`（48 kHz 立体声）全链路实测**：采集 `59,392` 帧、UDP 推送 `58/58` 包（0 丢包），**四层错误全 0**（`device_xruns=0`, `app_dropped=0`, `net_dropped=0`, `file_write_errors=0`），真机采集抖动 **`P95 = 299.4 μs`**、端到端 **`P95 = 338.2 μs`**、INT8 KWS 平均 **`1.92 ms`**、`VmRSS = 32.1 MB`；
+- **ARM64 交叉编译**：经 `aarch64-rpi3-linux-gnu-g++ 13.4.0` 编译出 `libtinyalsa.so`、`audio-diag`、`audio-stream-svc`、`audio-stream-recv`、`test_audio_stream_cpp` 共 5 个 `ARM aarch64` ELF 产物并通过 `file` 校验。

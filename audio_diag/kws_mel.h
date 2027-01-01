@@ -3,6 +3,10 @@
 
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #define KWS_SAMPLE_RATE    16000u
 #define KWS_WINDOW_SAMPLES 16000u
 #define KWS_N_FFT          512u
@@ -29,5 +33,9 @@ void kws_mel_init(kws_mel_t *m);
 int kws_mel_compute(const kws_mel_t *m,
                     const float *wav_16k,
                     float out_feat[KWS_FEAT_LEN]);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* KWS_MEL_H */

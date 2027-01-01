@@ -5,6 +5,10 @@
 #include <stdio.h>
 #include "audio_format.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #define WAV_HEADER_BYTES 44u
 
 typedef struct {
@@ -33,5 +37,9 @@ int wav_writer_close(wav_writer_t *w);
 void wav_pack_header(uint8_t out[WAV_HEADER_BYTES],
                      const audio_format_t *fmt,
                      uint32_t data_bytes);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* WAV_WRITER_H */

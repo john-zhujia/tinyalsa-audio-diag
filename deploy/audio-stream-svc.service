@@ -1,0 +1,30 @@
+[Unit]
+Description=TinyALSA Real-Time Audio Streaming, Edge KWS & IPC Diagnostics Service (audio-stream-svc)
+After=sound.target network.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/audio-stream-svc \
+  --backend alsa --card 1 --device 0 \
+  --rate 48000 --channels 2 --bits 16 \
+  --period-frames 1024 --period-count 4 \
+  --queue-cap 8 --full-policy drop-oldest \
+  --udp-dest 127.0.0.1:9200 \
+  --ipc-sock /run/audio-stream-svc/bus.sock \
+  --kws-model /opt/tinyalsa/models/kws_dscnn_int8.onnx \
+  --kws-stride-ms 200 \
+  --report /var/log/audio-stream-svc-last.json
+RuntimeDirectory=audio-stream-svc
+RuntimeDirectoryMode=0755
+Restart=on-failure
+RestartSec=2
+KillSignal=SIGTERM
+TimeoutStopSec=5
+MemoryMax=128M
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -4,6 +4,7 @@
 /build
 /build-asan
 /build-tsan
+/build-arm64
 /third_party/onnxruntime
 __pycache__/
 *.pyc
