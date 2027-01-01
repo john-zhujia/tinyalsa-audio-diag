@@ -138,8 +138,114 @@ def stage3_udp_stream_bit_exact_wav() -> None:
                 recv_proc.terminate()
 
 
-def stage4_kws_ipc_event_bus() -> None:
-    print("[Stage 4] Real DS-CNN INT8 KWS wake-up events over Unix Domain Socket IPC...")
+def stage4_udp_fault_proxy_and_plc() -> None:
+    print("[Stage 4] UDP fault-injection proxy (drops + reorder + bad CRC) & PLC timeline preservation...")
+    with tempfile.TemporaryDirectory() as td:
+        in_pcm = Path(td) / "tone_fault.pcm"
+        rx_wav = Path(td) / "rx_plc.wav"
+        rx_rep = Path(td) / "rx_fault_report.json"
+
+        # 30 blocks × 320 frames = 9600 frames (0.60 s @ 16 kHz mono)
+        samples = [int(10000 * ((i % 40) / 20.0 - 1.0)) for i in range(9600)]
+        in_pcm.write_bytes(struct.pack(f"<{len(samples)}h", *samples))
+
+        recv_proc = subprocess.Popen(
+            [
+                "./build-asan/audio-stream-recv",
+                "--bind", "127.0.0.1",
+                "--port", "0",
+                "--out-wav", str(rx_wav),
+                "--idle-timeout-ms", "2000",
+                "--report", str(rx_rep),
+            ],
+            cwd=str(ROOT),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        proxy_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        proxy_sock.bind(("127.0.0.1", 0))
+        proxy_port = proxy_sock.getsockname()[1]
+        proxy_sock.settimeout(0.2)
+        stop_proxy = threading.Event()
+        try:
+            recv_port = wait_ready_port(recv_proc, r"\[audio-stream-recv\] READY udp=[^:]+:(\d+)")
+
+            def fault_proxy() -> None:
+                held_pkt10: bytes | None = None
+                while not stop_proxy.is_set():
+                    try:
+                        data, _ = proxy_sock.recvfrom(65536)
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    if len(data) < 28:
+                        continue
+                    flags = data[3]
+                    seq = struct.unpack(">I", data[4:8])[0]
+                    if flags & 0x01:
+                        proxy_sock.sendto(data, ("127.0.0.1", recv_port))
+                        break
+                    # Drop seq 5, 6, 15 (3 lost packets)
+                    if seq in (5, 6, 15):
+                        continue
+                    # Reorder seq 10 & 11 (hold 10, send 11 then 10)
+                    if seq == 10:
+                        held_pkt10 = data
+                        continue
+                    if seq == 11:
+                        proxy_sock.sendto(data, ("127.0.0.1", recv_port))
+                        if held_pkt10 is not None:
+                            proxy_sock.sendto(held_pkt10, ("127.0.0.1", recv_port))
+                            held_pkt10 = None
+                        continue
+                    # Flip 1 bit in seq 20 payload -> bad CRC rejected by receiver
+                    if seq == 20:
+                        bad = bytearray(data)
+                        bad[30] ^= 0x01
+                        proxy_sock.sendto(bytes(bad), ("127.0.0.1", recv_port))
+                        continue
+                    proxy_sock.sendto(data, ("127.0.0.1", recv_port))
+
+            t_proxy = threading.Thread(target=fault_proxy, daemon=True)
+            t_proxy.start()
+
+            run_cmd([
+                "./build-asan/audio-stream-svc",
+                "--backend", "file",
+                "--in-file", str(in_pcm),
+                "--pace-realtime",
+                "--rate", "16000", "--channels", "1", "--bits", "16", "--period-frames", "320",
+                "--queue-cap", "8", "--full-policy", "block",
+                "--udp-dest", f"127.0.0.1:{proxy_port}",
+            ])
+            recv_proc.wait(timeout=5)
+            stop_proxy.set()
+            t_proxy.join(timeout=2)
+            assert recv_proc.returncode == 0
+            rx = json.loads(rx_rep.read_text(encoding="utf-8"))
+            assert rx["got_eos"] is True
+            assert rx["packets_bad"] == 1, f"Expected 1 bad CRC pkt, got {rx}"
+            assert rx["packets_out_of_order"] == 1, f"Expected 1 OOO pkt, got {rx}"
+            assert rx["packets_lost"] == 5, f"Expected 5 gap slots (5,6,10-early,15,20-badcrc), got {rx}"
+            assert rx["plc_frames_inserted"] == 5 * 320
+            # Exact WAV frame conservation: 9600 total frames preserved (0.00 ms timeline drift!)
+            assert rx["wav_total_frames"] == 9600, f"WAV timeline drifted: {rx}"
+            assert rx_wav.stat().st_size == 44 + 9600 * 2
+            print(
+                f"  -> PASS (drops=3+bad_crc=1+ooo=1 -> lost={rx['packets_lost']}, "
+                f"plc_frames={rx['plc_frames_inserted']}, wav_total_frames={rx['wav_total_frames']}/9600, 0 drift, ASan clean)"
+            )
+        finally:
+            stop_proxy.set()
+            proxy_sock.close()
+            if recv_proc.poll() is None:
+                recv_proc.terminate()
+
+
+def stage5_kws_ipc_event_bus() -> None:
+    print("[Stage 5] Real DS-CNN INT8 KWS wake-up events over Unix Domain Socket IPC (with fragmented STATUS)...")
     model = ROOT / "models" / "kws_dscnn_int8.onnx"
     vec_yes = ROOT / "models" / "test_vectors" / "clip_yes.pcm"
     if not model.exists() or not vec_yes.exists():
@@ -193,7 +299,10 @@ def stage4_kws_ipc_event_bus() -> None:
             cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             cli.settimeout(3.0)
             cli.connect(ipc_sock)
-            cli.sendall(b"STATUS\n")
+            # Send fragmented STATUS command across two writes to test async reassembly
+            cli.sendall(b"STA")
+            time.sleep(0.03)
+            cli.sendall(b"TUS\n")
             buf = b""
             while True:
                 try:
@@ -230,8 +339,8 @@ def stage4_kws_ipc_event_bus() -> None:
         )
 
 
-def stage5_live_alsa_hw_udp_kws(skip_hw: bool) -> None:
-    print("[Stage 5] Live ALSA hw:1,0 mic -> UDP stream + INT8 KWS + P99 Profiling...")
+def stage6_live_alsa_hw_udp_kws(skip_hw: bool) -> None:
+    print("[Stage 6] Live ALSA hw:1,0 mic -> UDP stream + INT8 KWS + P99 Profiling...")
     if skip_hw or not Path("/dev/snd/pcmC1D0c").exists():
         print("  -> SKIP (no hw:1,0 capture device or --no-hw)")
         return
@@ -285,13 +394,13 @@ def stage5_live_alsa_hw_udp_kws(skip_hw: bool) -> None:
                 recv_proc.terminate()
 
 
-def stage6_arm64_cross_compile() -> None:
-    print("[Stage 6] ARM64 cross-compilation & ELF verification...")
+def stage7_arm64_cross_compile_and_qemu() -> None:
+    print("[Stage 7] ARM64 cross-compilation & REAL QEMU aarch64 instruction execution...")
     user_tcs = sorted(
-        glob.glob(os.path.expanduser("~/.local/toolchains/*/bin/aarch64-*-linux-gnu-g++"))
-        + glob.glob(os.path.expanduser("~/.local/toolchains/*/*/bin/aarch64-*-linux-gnu-g++"))
+        glob.glob(os.path.expanduser("~/.local/toolchains/*/bin/aarch64-*-linux-gnu-gcc"))
+        + glob.glob(os.path.expanduser("~/.local/toolchains/*/*/bin/aarch64-*-linux-gnu-gcc"))
     )
-    has_sys = subprocess.run(["which", "aarch64-linux-gnu-g++"], capture_output=True).returncode == 0
+    has_sys = subprocess.run(["which", "aarch64-linux-gnu-gcc"], capture_output=True).returncode == 0
     if not user_tcs and not has_sys:
         print("  -> SKIP (no ARM64 cross-compiler installed)")
         return
@@ -303,13 +412,52 @@ def stage6_arm64_cross_compile() -> None:
         "build-arm64/audio-stream-svc",
         "build-arm64/audio-stream-recv",
         "build-arm64/test_audio_stream_cpp",
+        "build-arm64/test_wav_writer",
+        "build-arm64/test_audio_queue",
+        "build-arm64/test_audio_diag",
     ]
     out = run_cmd(["file", "-L", *bins]).stdout
     for b in bins:
         assert "ARM aarch64" in out, f"Missing ARM aarch64 in:\n{out}"
-    print("  -> PASS (all 5 ARM64 ELF artifacts verified):")
-    for line in out.strip().splitlines():
-        print("     ", line[:110])
+    print("  -> ELF check PASS (all 8 ARM64 artifacts verified)")
+
+    qemu = None
+    for cand in (os.path.expanduser("~/.local/bin/qemu-aarch64-static"), "qemu-aarch64-static", "qemu-aarch64"):
+        if os.path.isfile(cand) or subprocess.run(["which", cand], capture_output=True).returncode == 0:
+            qemu = cand
+            break
+    if not qemu:
+        print("  -> QEMU SKIP (install qemu-aarch64-static to execute ARM64 binaries)")
+        return
+
+    arm_gcc = user_tcs[0] if user_tcs else "aarch64-linux-gnu-gcc"
+    sysroot = run_cmd([arm_gcc, "--print-sysroot"]).stdout.strip()
+    if not sysroot or not os.path.isdir(sysroot):
+        sysroot = "/usr/aarch64-linux-gnu"
+
+    arm_tests = [
+        "build-arm64/test_wav_writer",
+        "build-arm64/test_audio_queue",
+        "build-arm64/test_audio_diag",
+        "build-arm64/test_audio_stream_cpp",
+    ]
+    for tbin in arm_tests:
+        run_cmd([qemu, "-L", sysroot, "-E", f"LD_LIBRARY_PATH={ROOT / 'build-arm64'}", tbin])
+
+    # Also execute ARM64 audio-diag end-to-end on synthetic PCM file under QEMU!
+    with tempfile.TemporaryDirectory() as td:
+        pcm = Path(td) / "arm_in.pcm"
+        wav = Path(td) / "arm_out.wav"
+        pcm.write_bytes(b"\x01\x00\x02\x00" * 1600)
+        run_cmd([
+            qemu, "-L", sysroot, "-E", f"LD_LIBRARY_PATH={ROOT / 'build-arm64'}",
+            "build-arm64/audio-diag",
+            "--backend", "file", "--in-file", str(pcm),
+            "--rate", "16000", "--channels", "1", "--bits", "16", "--period-frames", "320",
+            "--no-pace", "--full-policy", "block", "--out-wav", str(wav),
+        ])
+        assert wav.stat().st_size == 44 + 3200 * 2
+    print("  -> PASS (QEMU aarch64 executed all 4 ARM64 unit test suites + ARM64 audio-diag WAV E2E cleanly!)")
 
 
 def main() -> int:
@@ -320,10 +468,11 @@ def main() -> int:
     stage1_builds()
     stage2_unit_tests()
     stage3_udp_stream_bit_exact_wav()
-    stage4_kws_ipc_event_bus()
-    stage5_live_alsa_hw_udp_kws(args.no_hw)
-    stage6_arm64_cross_compile()
-    print("\n=== ALL 6 PROJECT-2 v3 STREAMING/IPC/PROFILING REGRESSION STAGES PASSED ===")
+    stage4_udp_fault_proxy_and_plc()
+    stage5_kws_ipc_event_bus()
+    stage6_live_alsa_hw_udp_kws(args.no_hw)
+    stage7_arm64_cross_compile_and_qemu()
+    print("\n=== ALL 7 PROJECT-2 v3 STREAMING/PLC/IPC + ARM64 QEMU REGRESSION STAGES PASSED ===")
     return 0
 
 

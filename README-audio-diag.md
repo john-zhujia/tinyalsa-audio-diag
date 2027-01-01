@@ -170,14 +170,15 @@ python3 audio_diag/tests/run_kws_benchmark.py
 | **推流服务 & 质量诊断接收端** | `audio_diag/cpp/audio_stream_svc_main.cpp`、`audio_diag/cpp/audio_stream_recv_main.cpp` | `audio-stream-svc` 一体化采集/推流/KWS/IPC 服务 + `audio-stream-recv` 收包端（丢包/乱序/坏 CRC 检测 + 网络延迟 P99 + WAV 重建校验） |
 | **ARM64 交叉编译 & 工程化** | `cmake/toolchain-aarch64.cmake`、`deploy/audio-stream-svc.service`、`.github/workflows/ci.yml` | 自动隔离宿主机 x86 ORT 库实现干净 ARM64 交叉编译 + `systemd` 托管配置 + GitHub Actions CI |
 
-### v3 一键 6 阶段回归与实测结果
+### v3 一键 7 阶段回归与实测结果
 
 ```bash
 python3 audio_diag/tests/run_v3_stream_regression.py
 ```
 
 实测数据（Standard + ASan/UBSan + `setarch -R` TSan 三构建全绿，0 竞态 0 泄漏）：
-- **UDP 私有协议推流端到端保真**：`30/30` 包零丢失，收发两端 WAV **SHA-256 逐比特一致**，采集抖动 `P95 = 27.0 μs`，UDP 网络延迟 `P95 = 170.8 μs`；
-- **端侧 INT8 KWS + Unix Socket IPC 实时联动**：独立客户端通过 Unix Socket 拿到实时 `STATUS` 并收到 **5 条实时 `yes` 唤醒 JSON 事件**，`e2e P95 = 1,562.2 μs`，进程常驻内存 `VmRSS = 31.5 MB`；
-- **真机麦克风 `hw:1,0`（48 kHz 立体声）全链路实测**：采集 `59,392` 帧、UDP 推送 `58/58` 包（0 丢包），**四层错误全 0**（`device_xruns=0`, `app_dropped=0`, `net_dropped=0`, `file_write_errors=0`），真机采集抖动 **`P95 = 299.4 μs`**、端到端 **`P95 = 338.2 μs`**、INT8 KWS 平均 **`1.92 ms`**、`VmRSS = 32.1 MB`；
-- **ARM64 交叉编译**：经 `aarch64-rpi3-linux-gnu-g++ 13.4.0` 编译出 `libtinyalsa.so`、`audio-diag`、`audio-stream-svc`、`audio-stream-recv`、`test_audio_stream_cpp` 共 5 个 `ARM aarch64` ELF 产物并通过 `file` 校验。
+- **UDP 私有协议推流端到端保真**：`30/30` 包零丢失，收发两端 WAV **SHA-256 逐比特一致**，采集抖动 `P95 = 27.2 μs`，UDP 网络延迟 `P95 = 185.6 μs`；
+- **UDP 故障代理压测 + 有界 PLC 静音补偿**：通过本地 UDP 故障代理注入丢包（`seq=5,6,15`）+ 乱序（`seq=10/11` 倒置）+ 1 比特翻转坏 CRC（`seq=20`），接收端精准检出 `packets_bad=1`、`packets_out_of_order=1`、`packets_lost=5`，插入 `1,600` 帧静音补偿使输出 WAV 精确保持 **`9,600/9,600` 帧（0 时长漂移）**，ASan/UBSan 全绿；
+- **端侧 INT8 KWS + 异步半包 Unix Socket IPC**：支持半包命令拼装（`"STA"`+`"TUS\n"`）与有界发送队列防慢订阅者阻塞；独立客户端实时拿到 `STATUS` 与 **5 条真实 `yes` 唤醒 JSON 事件**（INT8 平均 `1.35 ms`，`VmRSS = 32.0 MB`）；
+- **真机麦克风 `hw:1,0`（48 kHz 立体声）全链路实测**：采集 `59,392` 帧、UDP 推送 `58/58` 包（0 丢包），**四层错误全 0**（`device_xruns=0`, `app_dropped=0`, `net_dropped=0`, `file_write_errors=0`），真机采集抖动 **`P95 = 38.4 μs`**、端到端 **`P95 = 150.9 μs`**、INT8 KWS 平均 **`1.35 ms`**、`VmRSS = 32.1 MB`；
+- **ARM64 交叉编译与 QEMU 真指令执行**：经 `aarch64-rpi3-linux-gnu-g++ 13.4.0` 编译 8 个 `ARM aarch64` ELF 产物，并在 `qemu-aarch64-static` 下**真实执行跑通全部 4 组 ARM64 C99/C++17 单元测试 + ARM64 `audio-diag` 端到端 WAV 录制校验**。

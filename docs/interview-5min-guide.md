@@ -253,11 +253,11 @@ ALSA hw:1,0 / File ─▶ audio_queue (capacity+2 零拷贝块池) ─▶ Consum
 ```
 
 ### 2. v3 高频面试追问 4 核心点（对标影石/OBSBOT/WYZE/拓竹/大漠大/小鹏）
-1. **为什么实时音频流用 UDP 私有协议而不用 TCP？怎么查丢包乱序？**
-   - TCP 丢包重传会触发队头阻塞（HOL Blocking）拉高音频卡顿延迟；我们手写 28 字节大端头（`0xA15A` + `seq` + `capture_ts_us` + 格式 + 尾部 CRC16），UDP 设 `SOCK_NONBLOCK | MSG_DONTWAIT`，把网络发送失败隔离到**第四层错误 `net_dropped_packets`**，绝不反压阻塞音频采集；`audio-stream-recv` 通过 `expected_seq` 精确检测丢包与乱序，环回实测 **30/30 包零丢失且 WAV SHA-256 逐比特一致**。
+1. **为什么实时音频流用 UDP 私有协议而不用 TCP？怎么查丢包乱序并保证时长不漂移？**
+   - TCP 丢包重传会触发队头阻塞（HOL Blocking）拉高音频卡顿延迟；我们手写 28 字节大端头（`0xA15A` + `seq` + `capture_ts_us` + 格式 + 尾部 CRC16），UDP 设 `SOCK_NONBLOCK | MSG_DONTWAIT`，把网络发送失败隔离到**第四层错误 `net_dropped_packets`**，绝不反压阻塞音频采集；`audio-stream-recv` 通过 `expected_seq` 精确检测丢包与乱序并加入**有界 PLC 静音补偿**（单次封顶 50 包防大序号跳变写爆磁盘，迟到乱序包不重复写盘）。环回实测 **30/30 包零丢失 WAV SHA-256 逐比特一致**；UDP 故障代理注入丢包+乱序+坏 CRC 实测输出 WAV 精确保持 **`9,600/9,600` 帧零时长漂移**。
 2. **微秒级抖动与 P99 Profiling 怎么保证长期运行不内存泄漏？**
-   - 采集抖动为 `|实际块间隔 - 理论周期|`（如 48 kHz / 1024 帧 = 21,333 μs），`LatencySeries` 采用固定上限（8,192 槽）环形覆写 + 互斥锁快照，并配合 `/proc/self/status` `VmRSS` 监控内存占用；真机 `hw:1,0` 实测采集抖动 `P95 = 299.4 μs`、端到端 `P95 = 338.2 μs`、`VmRSS = 32.1 MB`。
-3. **Unix Domain Socket IPC 总线如何抗客户端异常崩溃？**
-   - 服务端忽略 `SIGPIPE` 并对所有客户端采用非阻塞 `MSG_DONTWAIT | MSG_NOSIGNAL` 广播，遇 `recv==0` 或 `EPIPE` 立即关闭摘除该 fd，保证外部订阅进程崩溃绝不影响音频采集与推理；实测独立 IPC 客户端实时拿到 `STATUS` 和 5 条真实 `yes` 唤醒事件。
-4. **ARM64 交叉编译如何规避第三方 x86 动态库冲突？**
-   - 在 `CMakeLists.txt` 里通过 `NOT CMAKE_CROSSCOMPILING` 自动屏蔽宿主机 x86 `libonnxruntime.so`，使用 `cmake/toolchain-aarch64.cmake` 一键编出 `libtinyalsa.so`、`audio-diag`、`audio-stream-svc`、`audio-stream-recv` 等 5 个 `ARM aarch64` ELF 产物（保留纯 C `kws_mel.c` FFT/Log-Mel，接入 ARM64 版 ORT SDK 即可直接上板运行）。
+   - 采集抖动为 `|实际块间隔 - 理论周期|`（如 48 kHz / 1024 帧 = 21,333 μs），`LatencySeries` 采用固定上限（8,192 槽）环形覆写 + 互斥锁快照，并配合 `/proc/self/status` `VmRSS` 监控内存占用；真机 `hw:1,0` 实测采集抖动 `P95 = 38.4 μs`、端到端 `P95 = 150.9 μs`、`VmRSS = 32.1 MB`。
+3. **Unix Domain Socket IPC 总线如何处理半包命令与客户端异常崩溃？**
+   - 为每个 IPC 客户端维护独立 `IpcSession`（`rx_buf` 拼装半包如 `"STA"`+`"TUS\n"` + 4 KB 长度保护，有界 `tx_queue` + `tx_offset` 防慢订阅者阻塞或破坏半行 JSON），忽略 `SIGPIPE` + `MSG_DONTWAIT | MSG_NOSIGNAL`，遇断开或 `EPIPE` 立即关闭摘除；实测独立客户端分片查询 `STATUS` 并实时收到 5 条真实 `yes` 唤醒事件。
+4. **ARM64 交叉编译如何规避第三方 x86 动态库冲突并实测验证？**
+   - 在 `CMakeLists.txt` 里通过 `NOT CMAKE_CROSSCOMPILING` 自动屏蔽宿主机 x86 `libonnxruntime.so`，使用 `cmake/toolchain-aarch64.cmake` 一键编出 8 个 `ARM aarch64` ELF 产物，并通过 `qemu-aarch64-static -L <sysroot>` 在 ARM64 指令集下**真实跑通全部 4 组 C99/C++17 单元测试与 `audio-diag` 端到端录制**。

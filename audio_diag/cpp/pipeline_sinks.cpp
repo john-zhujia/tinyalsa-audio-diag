@@ -175,6 +175,42 @@ bool IpcEventBus::start(const std::string &socket_path,
     return true;
 }
 
+bool IpcEventBus::flush_session(IpcSession &sess) {
+    while (!sess.tx_queue.empty()) {
+        const std::string &front = sess.tx_queue.front();
+        const char *ptr = front.data() + sess.tx_offset;
+        size_t rem = front.size() - sess.tx_offset;
+        ssize_t n = ::send(sess.fd, ptr, rem, MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (n > 0) {
+            sess.tx_offset += static_cast<size_t>(n);
+            if (sess.tx_offset >= front.size()) {
+                sess.tx_queue.pop_front();
+                sess.tx_offset = 0;
+            }
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return true; // Keep alive, retry next tick
+        return false; // Peer disconnected / broken pipe
+    }
+    return true;
+}
+
+void IpcEventBus::enqueue_line(IpcSession &sess, std::string line) {
+    constexpr size_t kMaxQueuedLines = 64u;
+    if (line.empty() || line.back() != '\n') line.push_back('\n');
+    // Preserve partially sent front line if tx_offset > 0; drop oldest complete unsent line on overflow
+    if (sess.tx_queue.size() >= kMaxQueuedLines) {
+        if (sess.tx_offset > 0 && sess.tx_queue.size() >= 2) {
+            sess.tx_queue.erase(sess.tx_queue.begin() + 1);
+        } else if (sess.tx_offset == 0) {
+            sess.tx_queue.pop_front();
+        }
+        ++ipc_slow_drops_;
+    }
+    sess.tx_queue.push_back(std::move(line));
+}
+
 void IpcEventBus::poll_once() {
     if (listen_fd_ < 0) return;
 
@@ -182,32 +218,56 @@ void IpcEventBus::poll_once() {
     for (;;) {
         int cfd = ::accept4(listen_fd_, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
         if (cfd < 0) break;
-        clients_.push_back(cfd);
+        IpcSession sess;
+        sess.fd = cfd;
+        clients_.push_back(std::move(sess));
     }
 
-    // 2. Service non-blocking STATUS commands or prune disconnected clients
-    std::vector<int> alive;
+    // 2. Service non-blocking fragmented commands, flush pending TX, prune disconnected clients
+    constexpr size_t kMaxIpcRxBytes = 4096u;
+    std::vector<IpcSession> alive;
     alive.reserve(clients_.size());
-    for (int cfd : clients_) {
-        char buf[128];
-        ssize_t n = ::recv(cfd, buf, sizeof(buf) - 1, MSG_DONTWAIT);
-        if (n == 0) {
-            ::close(cfd);
-            continue;
-        }
-        if (n > 0) {
-            buf[n] = '\0';
-            std::string cmd(buf);
-            if (cmd.find("STATUS") != std::string::npos && status_cb_) {
-                std::string reply = status_cb_() + "\n";
-                (void)::send(cfd, reply.data(), reply.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
-                ++status_queries_served_;
+    for (auto &sess : clients_) {
+        bool keep = true;
+        char buf[256];
+        for (;;) {
+            ssize_t n = ::recv(sess.fd, buf, sizeof(buf), MSG_DONTWAIT);
+            if (n > 0) {
+                if (sess.rx_buf.size() + static_cast<size_t>(n) > kMaxIpcRxBytes) {
+                    keep = false;
+                    break;
+                }
+                sess.rx_buf.append(buf, static_cast<size_t>(n));
+                // Parse all complete newline-delimited commands (handles fragmented "STA"+"TUS\n")
+                for (;;) {
+                    size_t nl = sess.rx_buf.find('\n');
+                    if (nl == std::string::npos) break;
+                    std::string cmd = sess.rx_buf.substr(0, nl);
+                    sess.rx_buf.erase(0, nl + 1);
+                    if (cmd.find("STATUS") != std::string::npos && status_cb_) {
+                        enqueue_line(sess, status_cb_());
+                        ++status_queries_served_;
+                    }
+                }
+                continue;
             }
-        } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-            ::close(cfd);
-            continue;
+            if (n == 0) {
+                keep = false;
+                break;
+            }
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            keep = false;
+            break;
         }
-        alive.push_back(cfd);
+        if (keep && !flush_session(sess)) {
+            keep = false;
+        }
+        if (keep) {
+            alive.push_back(std::move(sess));
+        } else {
+            ::close(sess.fd);
+        }
     }
     clients_.swap(alive);
 }
@@ -215,26 +275,24 @@ void IpcEventBus::poll_once() {
 void IpcEventBus::broadcast_event(const std::string &json_line) {
     if (listen_fd_ < 0) return;
     poll_once();
-    std::string wire = json_line;
-    if (wire.empty() || wire.back() != '\n') wire.push_back('\n');
-
-    std::vector<int> alive;
+    std::vector<IpcSession> alive;
     alive.reserve(clients_.size());
-    for (int cfd : clients_) {
-        ssize_t n = ::send(cfd, wire.data(), wire.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
-        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-            ::close(cfd);
-            continue;
+    for (auto &sess : clients_) {
+        enqueue_line(sess, json_line);
+        if (flush_session(sess)) {
+            alive.push_back(std::move(sess));
+        } else {
+            ::close(sess.fd);
         }
-        alive.push_back(cfd);
     }
     clients_.swap(alive);
     ++events_published_;
 }
 
 void IpcEventBus::stop() {
-    for (int cfd : clients_) {
-        ::close(cfd);
+    for (auto &sess : clients_) {
+        (void)flush_session(sess);
+        ::close(sess.fd);
     }
     clients_.clear();
     if (listen_fd_ >= 0) {

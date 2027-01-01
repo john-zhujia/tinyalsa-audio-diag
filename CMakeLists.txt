@@ -120,6 +120,18 @@ if(TINYALSA_BUILD_AUDIO_DIAG)
 
     set(AUDIO_DIAG_ALL_TARGETS audio_diag_core audio-diag)
 
+    # Pure-C audio_diag unit tests (also built under ARM64 cross-compile for QEMU execution)
+    foreach(CTEST IN ITEMS test_wav_writer test_audio_queue test_audio_diag)
+        add_executable("${CTEST}" "audio_diag/tests/${CTEST}.c")
+        target_link_libraries("${CTEST}" PRIVATE "audio_diag_core" "tinyalsa" Threads::Threads m)
+        if(HAS_LOCAL_ORT)
+            set_target_properties("${CTEST}" PROPERTIES
+                BUILD_RPATH "${ORT_ROOT}/lib"
+                INSTALL_RPATH "$ORIGIN/../lib:${ORT_ROOT}/lib")
+        endif()
+        list(APPEND AUDIO_DIAG_ALL_TARGETS "${CTEST}")
+    endforeach()
+
     # v3 C++17 real-time streaming + IPC event bus + microsecond profiling layer
     if(TINYALSA_BUILD_CPP_STREAM_SVC)
         add_library("audio_stream_core" STATIC "audio_diag/cpp/pipeline_sinks.cpp")

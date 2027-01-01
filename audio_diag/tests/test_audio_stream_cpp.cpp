@@ -135,11 +135,15 @@ void test_udp_sink_and_ipc_bus() {
         assert(bus.subscriber_count() == 1);
 
         bus.broadcast_event("{\"event\":\"kws_hit\",\"keyword\":\"yes\"}");
-        const char *q = "STATUS\n";
-        assert(::send(cfd, q, std::strlen(q), 0) > 0);
+        // Test fragmented IPC command arrival ("STA" then "TUS\n")
+        assert(::send(cfd, "STA", 3, 0) == 3);
         bus.poll_once();
+        assert(bus.status_queries_served() == 0);
+        assert(::send(cfd, "TUS\n", 4, 0) == 4);
+        bus.poll_once();
+        assert(bus.status_queries_served() == 1);
 
-        char ibuf[1024] = {};
+        char ibuf[2048] = {};
         ssize_t rn = ::recv(cfd, ibuf, sizeof(ibuf) - 1, 0);
         assert(rn > 0);
         std::string rstr(ibuf);
@@ -149,7 +153,7 @@ void test_udp_sink_and_ipc_bus() {
     }
     // Verify RAII unlink cleaned socket file
     assert(::access(spath.c_str(), F_OK) != 0);
-    std::cout << "[PASS] test_udp_sink_and_ipc_bus\n";
+    std::cout << "[PASS] test_udp_sink_and_ipc_bus (fragmented IPC reassembly verified)\n";
 }
 
 } // namespace

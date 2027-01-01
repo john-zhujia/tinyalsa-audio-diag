@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -119,16 +120,28 @@ public:
 
     uint64_t events_published() const noexcept { return events_published_; }
     uint64_t status_queries_served() const noexcept { return status_queries_served_; }
+    uint64_t ipc_slow_drops() const noexcept { return ipc_slow_drops_; }
     size_t subscriber_count() const noexcept { return clients_.size(); }
 
 private:
+    struct IpcSession {
+        int fd = -1;
+        std::string rx_buf;
+        std::deque<std::string> tx_queue;
+        size_t tx_offset = 0;
+    };
+
+    bool flush_session(IpcSession &sess);
+    void enqueue_line(IpcSession &sess, std::string line);
+
     std::string sock_path_;
     int listen_fd_ = -1;
     bool path_created_ = false;
     StatusProvider status_cb_;
-    std::vector<int> clients_;
+    std::vector<IpcSession> clients_;
     uint64_t events_published_ = 0;
     uint64_t status_queries_served_ = 0;
+    uint64_t ipc_slow_drops_ = 0;
 };
 
 } // namespace audio_svc

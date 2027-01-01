@@ -27,6 +27,7 @@ void print_usage(const char *prog) {
               << "  --bind <ip>           Listen IP (default: 127.0.0.1)\n"
               << "  --port <port>         UDP port, 0=ephemeral (default: 9200)\n"
               << "  --out-wav <path>      Optional WAV file reconstructed from UDP stream\n"
+              << "  --no-plc              Disable zero-fill Packet Loss Concealment on seq gaps\n"
               << "  --idle-timeout-ms <n> Stop after idle ms with no packets (default: 2000)\n"
               << "  --report <path>       Write receiver JSON quality report\n";
 }
@@ -37,6 +38,7 @@ int main(int argc, char **argv) {
     std::string bind_ip = "127.0.0.1";
     uint16_t port = 9200;
     std::string out_wav;
+    bool enable_plc = true;
     int idle_timeout_ms = 2000;
     std::string report_path;
 
@@ -50,6 +52,7 @@ int main(int argc, char **argv) {
         else if (a == "--bind") bind_ip = need("--bind");
         else if (a == "--port") port = static_cast<uint16_t>(std::atoi(need("--port")));
         else if (a == "--out-wav") out_wav = need("--out-wav");
+        else if (a == "--no-plc") enable_plc = false;
         else if (a == "--idle-timeout-ms") idle_timeout_ms = std::atoi(need("--idle-timeout-ms"));
         else if (a == "--report") report_path = need("--report");
         else { std::cerr << "Unknown option: " << a << "\n"; return 1; }
@@ -102,6 +105,10 @@ int main(int argc, char **argv) {
     uint64_t packets_lost = 0;
     uint64_t packets_ooo = 0;
     uint64_t frames_received = 0;
+    uint64_t plc_frames_inserted = 0;
+    uint32_t nominal_frames_per_pkt = 0;
+    uint32_t nominal_bpf = 0;
+    std::vector<uint8_t> plc_zeros;
     bool got_eos = false;
     audio_svc::LatencySeries net_latency_us;
     int64_t last_rx_ms = audio_svc::monotonic_now_ms();
@@ -131,24 +138,19 @@ int main(int argc, char **argv) {
 
         if (hdr.flags & audio_svc::kStreamFlagEos) {
             got_eos = true;
+            // Handle trailing lost packets right before EOS
+            if (have_seq && hdr.seq > expected_seq) {
+                uint32_t gap = hdr.seq - expected_seq;
+                packets_lost += static_cast<uint64_t>(gap);
+                if (enable_plc && wav_open && nominal_frames_per_pkt > 0) {
+                    uint32_t capped = gap > 50u ? 50u : gap;
+                    for (uint32_t g = 0; g < capped; ++g) {
+                        (void)wav_writer_write(&writer, plc_zeros.data(), nominal_frames_per_pkt);
+                        plc_frames_inserted += nominal_frames_per_pkt;
+                    }
+                }
+            }
             break;
-        }
-
-        ++packets_ok;
-        if (!have_seq) {
-            have_seq = true;
-            expected_seq = hdr.seq + 1;
-        } else if (hdr.seq == expected_seq) {
-            ++expected_seq;
-        } else if (hdr.seq > expected_seq) {
-            packets_lost += static_cast<uint64_t>(hdr.seq - expected_seq);
-            expected_seq = hdr.seq + 1;
-        } else {
-            ++packets_ooo;
-        }
-
-        if (rx_us >= static_cast<int64_t>(hdr.capture_ts_us)) {
-            net_latency_us.record(rx_us - static_cast<int64_t>(hdr.capture_ts_us));
         }
 
         if (!out_wav.empty() && !wav_open && hdr.frames > 0) {
@@ -160,9 +162,42 @@ int main(int argc, char **argv) {
             fmt.period_count = 4;
             if (wav_writer_open(&writer, out_wav.c_str(), &fmt) == 0) {
                 wav_open = true;
+                nominal_frames_per_pkt = hdr.frames;
+                nominal_bpf = audio_bytes_per_frame(&fmt);
+                plc_zeros.assign(static_cast<size_t>(nominal_frames_per_pkt) * nominal_bpf, 0u);
             }
         }
-        if (wav_open && pcm && hdr.frames > 0) {
+
+        ++packets_ok;
+        bool is_ooo = false;
+        if (!have_seq) {
+            have_seq = true;
+            expected_seq = hdr.seq + 1;
+        } else if (hdr.seq == expected_seq) {
+            ++expected_seq;
+        } else if (hdr.seq > expected_seq) {
+            uint32_t gap = hdr.seq - expected_seq;
+            packets_lost += static_cast<uint64_t>(gap);
+            if (enable_plc && wav_open && nominal_frames_per_pkt > 0) {
+                // Bounded Packet Loss Concealment (zero-fill) to preserve WAV timeline synchronization
+                uint32_t capped = gap > 50u ? 50u : gap;
+                for (uint32_t g = 0; g < capped; ++g) {
+                    (void)wav_writer_write(&writer, plc_zeros.data(), nominal_frames_per_pkt);
+                    plc_frames_inserted += nominal_frames_per_pkt;
+                }
+            }
+            expected_seq = hdr.seq + 1;
+        } else {
+            ++packets_ooo;
+            is_ooo = true;
+        }
+
+        if (rx_us >= static_cast<int64_t>(hdr.capture_ts_us)) {
+            net_latency_us.record(rx_us - static_cast<int64_t>(hdr.capture_ts_us));
+        }
+
+        // Write in-order payload to WAV (avoid duplicating already PLC-concealed late out-of-order packets)
+        if (wav_open && pcm && hdr.frames > 0 && !(enable_plc && is_ooo)) {
             (void)wav_writer_write(&writer, pcm, hdr.frames);
         }
         frames_received += hdr.frames;
@@ -184,6 +219,8 @@ int main(int argc, char **argv) {
       << "\"packets_lost\":" << packets_lost << ","
       << "\"packets_out_of_order\":" << packets_ooo << ","
       << "\"frames_received\":" << frames_received << ","
+      << "\"plc_frames_inserted\":" << plc_frames_inserted << ","
+      << "\"wav_total_frames\":" << (wav_open ? writer.frames_written : 0ULL) << ","
       << "\"net_latency_us\":{"
       << "\"avg\":" << lat.avg_us
       << ",\"p50\":" << lat.p50_us
