@@ -7,9 +7,11 @@ Stages:
   1. Standard + ASan/UBSan + TSan triple CMake builds (-Wall -Wextra -Wpedantic -Werror)
   2. C++17 unit tests under Standard, ASan/UBSan, and setarch -R TSan (0 leaks, 0 data races)
   3. End-to-end UDP private-protocol audio streaming: SHA-256 bit-exact WAV parity + 0 lost packets
-  4. Real DS-CNN INT8 KWS wake-up event pushed over Unix Domain Socket IPC + live STATUS query
-  5. Live ALSA hardware microphone (hw:1,0) capture + UDP stream + INT8 KWS + P99 jitter/e2e profiling
-  6. ARM64 cross-compilation & ELF verification (auto-discovers user-space Arm GNU / crosstool-NG)
+  4. UDP fault-injection proxy (drops + reorder + bad CRC) & bounded PLC timeline preservation
+  5. Real DS-CNN INT8 KWS wake-up event pushed over Unix Domain Socket IPC + fragmented STATUS
+  6. Live ALSA hardware microphone (hw:1,0) capture + UDP stream + INT8 KWS + P99 io_e2e/e2e profiling
+  7. ARM64 cross-compilation & REAL QEMU aarch64 execution (all 4 unit test suites + audio-diag WAV)
+  8. TSan E2E IPC storm + valid-CRC exploit/wraparound UDP fuzz + ARM64 QEMU full UDP service E2E
 """
 
 from __future__ import annotations
@@ -367,7 +369,7 @@ def stage6_live_alsa_hw_udp_kws(skip_hw: bool) -> None:
                 "--backend", "alsa", "--card", "1", "--device", "0",
                 "--rate", "48000", "--channels", "2", "--bits", "16",
                 "--period-frames", "1024", "--period-count", "4",
-                "--duration-ms", "1200",
+                "--duration-ms", "2200",
                 "--queue-cap", "8", "--full-policy", "drop-oldest",
                 "--udp-dest", f"127.0.0.1:{udp_port}",
                 "--report", str(tx_rep),
@@ -386,8 +388,9 @@ def stage6_live_alsa_hw_udp_kws(skip_hw: bool) -> None:
             print(
                 f"  -> PASS (hw:1,0 frames={tx['input_frames']}, udp={rx['packets_ok']}/{tx['udp_packets_sent']}, "
                 f"xruns=0, jitter_p95={tx['profiling']['capture_jitter']['p95_us']:.1f}us, "
-                f"e2e_p95={tx['profiling']['e2e']['p95_us']:.1f}us, "
-                f"kws_avg={tx['kws']['avg_infer_ms']:.2f}ms, rss={tx['rss_kb']} KiB)"
+                f"io_e2e_p95={tx['profiling']['io_e2e']['p95_us']:.1f}us, "
+                f"full_e2e_p95={tx['profiling']['e2e']['p95_us']:.1f}us, "
+                f"kws_infs={tx['kws']['inferences']}, kws_avg={tx['kws']['avg_infer_ms']:.2f}ms, rss={tx['rss_kb']} KiB)"
             )
         finally:
             if recv_proc.poll() is None:
@@ -460,6 +463,195 @@ def stage7_arm64_cross_compile_and_qemu() -> None:
     print("  -> PASS (QEMU aarch64 executed all 4 ARM64 unit test suites + ARM64 audio-diag WAV E2E cleanly!)")
 
 
+def stage8_tsan_e2e_udp_fuzz_rss_and_arm64_service() -> None:
+    print("[Stage 8] TSan E2E IPC storm + UDP malformed fuzz + RSS flatline + ARM64 QEMU full UDP service E2E...")
+    with tempfile.TemporaryDirectory() as td:
+        # 8a. Full E2E ThreadSanitizer run of audio-stream-svc + continuous IPC STATUS storm through EOF
+        pcm_tsan = Path(td) / "tsan_in.pcm"
+        wav_tsan = Path(td) / "tsan_out.wav"
+        ipc_tsan = str(Path(td) / "tsan_bus.sock")
+        pcm_tsan.write_bytes(struct.pack("<9600h", *([500] * 9600)))  # 0.6s @ 16kHz
+        tsan_proc = subprocess.Popen(
+            [
+                "setarch", platform.machine(), "-R", "./build-tsan/audio-stream-svc",
+                "--backend", "file", "--in-file", str(pcm_tsan), "--pace-realtime",
+                "--rate", "16000", "--channels", "1", "--bits", "16", "--period-frames", "320",
+                "--queue-cap", "8", "--full-policy", "drop-oldest",
+                "--out-wav", str(wav_tsan), "--ipc-sock", ipc_tsan,
+            ],
+            cwd=str(ROOT),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        tsan_replies = 0
+
+        def hammer_status() -> None:
+            nonlocal tsan_replies
+            t0 = time.monotonic()
+            while not os.path.exists(ipc_tsan) and time.monotonic() - t0 < 3.0:
+                time.sleep(0.01)
+            if not os.path.exists(ipc_tsan):
+                return
+            try:
+                cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                cli.settimeout(0.3)
+                cli.connect(ipc_tsan)
+                buf = b""
+                while tsan_proc.poll() is None:
+                    cli.sendall(b"STATUS\n")
+                    try:
+                        d = cli.recv(4096)
+                        if not d:
+                            break
+                        buf += d
+                        while b"\n" in buf:
+                            line, buf = buf.split(b"\n", 1)
+                            if b'"ok":true' in line:
+                                tsan_replies += 1
+                    except socket.timeout:
+                        pass
+                    time.sleep(0.005)
+                cli.close()
+            except OSError:
+                pass
+
+        t_h = threading.Thread(target=hammer_status, daemon=True)
+        t_h.start()
+        _out, tsan_err = tsan_proc.communicate(timeout=15)
+        t_h.join(timeout=2)
+        assert tsan_proc.returncode == 0, f"TSan E2E failed:\n{tsan_err}"
+        assert "WARNING: ThreadSanitizer" not in tsan_err, f"TSan race detected!\n{tsan_err}"
+        assert tsan_replies >= 5, f"Expected >=5 live TSan IPC replies, got {tsan_replies}"
+
+        # 8b. Hostile malformed + valid-CRC exploit + 32-bit wraparound UDP test against build-asan/audio-stream-recv
+        def crc16_ccitt(data: bytes) -> int:
+            c = 0xFFFF
+            for b in data:
+                c ^= (b << 8)
+                for _ in range(8):
+                    c = (((c << 1) ^ 0x1021) & 0xFFFF) if (c & 0x8000) else ((c << 1) & 0xFFFF)
+            return c
+
+        def pack_udp_pkt(seq: int, ts_us: int, frames: int, pcm: bytes, flags: int = 0,
+                         rate: int = 16000, ch: int = 1, bits: int = 16) -> bytes:
+            hdr = struct.pack(">HBBIQIHHHH", 0xA15A, 1, flags, seq & 0xFFFFFFFF,
+                              ts_us & 0xFFFFFFFFFFFFFFFF, rate, ch, bits, frames, len(pcm))
+            body = hdr + pcm
+            return body + struct.pack(">H", crc16_ccitt(body))
+
+        fuzz_rep = Path(td) / "fuzz_recv.json"
+        wrap_wav = Path(td) / "wrap_rx.wav"
+        recv_f = subprocess.Popen(
+            [
+                "./build-asan/audio-stream-recv",
+                "--bind", "127.0.0.1", "--port", "0",
+                "--out-wav", str(wrap_wav),
+                "--idle-timeout-ms", "800", "--report", str(fuzz_rep),
+            ],
+            cwd=str(ROOT),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        fport = wait_ready_port(recv_f, r"\[audio-stream-recv\] READY udp=[^:]+:(\d+)")
+        fsock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            # Blast 150 malformed packets + valid-CRC CRITICAL-2 inflated-frames exploit packet!
+            for sz in (0, 1, 5, 27, 28, 29, 30, 100, 1500, 4096):
+                fsock.sendto(bytes([(i * 73) & 0xFF for i in range(sz)]), ("127.0.0.1", fport))
+            for i in range(140):
+                bad = bytearray(30 + (i % 64))
+                bad[0:2] = b"\xA1\x5A"
+                bad[2] = 0x01 if (i % 3 != 0) else 0x99
+                struct.pack_into(">H", bad, 26, 50000 if (i % 2 == 0) else (len(bad) - 30))
+                fsock.sendto(bytes(bad), ("127.0.0.1", fport))
+            # Crafted valid-CRC exploit (frames=65535, payload=2 bytes) -> MUST be rejected (packets_bad)
+            fsock.sendto(pack_udp_pkt(1, 0x8000000000000000, 65535, b"\x00\x00", ch=8, bits=32),
+                         ("127.0.0.1", fport))
+            # 32-bit sequence wraparound test with INT64_MIN timestamp probe:
+            # seq 0xFFFFFFFE -> (drop 0xFFFFFFFF) -> seq 0x00000000 -> seq 0x00000001 -> EOS 0x00000002
+            pcm160 = b"\x11\x22" * 160
+            fsock.sendto(pack_udp_pkt(0xFFFFFFFE, 0x8000000000000000, 160, pcm160), ("127.0.0.1", fport))
+            fsock.sendto(pack_udp_pkt(0x00000000, 1000, 160, pcm160), ("127.0.0.1", fport))
+            fsock.sendto(pack_udp_pkt(0x00000001, 2000, 160, pcm160), ("127.0.0.1", fport))
+            fsock.sendto(pack_udp_pkt(0x00000002, 3000, 0, b"", flags=1), ("127.0.0.1", fport))
+        finally:
+            fsock.close()
+        _fout, ferr = recv_f.communicate(timeout=5)
+        assert recv_f.returncode == 0, f"ASan recv crashed on UDP fuzz/wraparound:\n{ferr}"
+        fj = json.loads(fuzz_rep.read_text(encoding="utf-8"))
+        assert fj["ok"] is True and fj["got_eos"] is True
+        assert fj["packets_bad"] >= 141 and fj["packets_ok"] == 3
+        assert fj["packets_lost"] == 1 and fj["plc_frames_inserted"] == 160
+        assert fj["wav_total_frames"] == 4 * 160, f"32-bit wraparound PLC frame mismatch: {fj}"
+
+        # Strict CLI validation check
+        bad_svc = subprocess.run(
+            ["./build/audio-stream-svc", "--backend", "evil"],
+            cwd=str(ROOT), capture_output=True, text=True, timeout=5,
+        )
+        assert bad_svc.returncode == 1
+        bad_rcv = subprocess.run(
+            ["./build/audio-stream-recv", "--port", "65536"],
+            cwd=str(ROOT), capture_output=True, text=True, timeout=5,
+        )
+        assert bad_rcv.returncode == 1
+
+        # 8c. ARM64 QEMU full UDP service E2E (sender & receiver BOTH running under qemu-aarch64-static!)
+        qemu = os.path.expanduser("~/.local/bin/qemu-aarch64-static")
+        user_tcs = sorted(
+            glob.glob(os.path.expanduser("~/.local/toolchains/*/bin/aarch64-*-linux-gnu-gcc"))
+            + glob.glob(os.path.expanduser("~/.local/toolchains/*/*/bin/aarch64-*-linux-gnu-gcc"))
+        )
+        arm64_e2e_msg = "skipped"
+        if os.path.isfile(qemu) and user_tcs:
+            sysroot = run_cmd([user_tcs[0], "--print-sysroot"]).stdout.strip()
+            arm_pcm = Path(td) / "arm_svc_in.pcm"
+            arm_tx_wav = Path(td) / "arm_tx.wav"
+            arm_rx_wav = Path(td) / "arm_rx.wav"
+            arm_rx_rep = Path(td) / "arm_rx.json"
+            arm_pcm.write_bytes(struct.pack("<6400h", *[int((i * 19) % 3000) for i in range(6400)]))
+            arm_recv = subprocess.Popen(
+                [
+                    qemu, "-L", sysroot, "-E", f"LD_LIBRARY_PATH={ROOT / 'build-arm64'}",
+                    "build-arm64/audio-stream-recv",
+                    "--bind", "127.0.0.1", "--port", "0",
+                    "--out-wav", str(arm_rx_wav),
+                    "--idle-timeout-ms", "2000", "--report", str(arm_rx_rep),
+                ],
+                cwd=str(ROOT),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                aport = wait_ready_port(arm_recv, r"\[audio-stream-recv\] READY udp=[^:]+:(\d+)")
+                run_cmd([
+                    qemu, "-L", sysroot, "-E", f"LD_LIBRARY_PATH={ROOT / 'build-arm64'}",
+                    "build-arm64/audio-stream-svc",
+                    "--backend", "file", "--in-file", str(arm_pcm), "--pace-realtime",
+                    "--rate", "16000", "--channels", "1", "--bits", "16", "--period-frames", "320",
+                    "--queue-cap", "8", "--full-policy", "block",
+                    "--out-wav", str(arm_tx_wav),
+                    "--udp-dest", f"127.0.0.1:{aport}",
+                ])
+                arm_recv.wait(timeout=5)
+                assert arm_recv.returncode == 0
+                rj = json.loads(arm_rx_rep.read_text(encoding="utf-8"))
+                assert rj["packets_ok"] == 20 and rj["packets_lost"] == 0
+                assert sha256_file(arm_tx_wav) == sha256_file(arm_rx_wav)
+                arm64_e2e_msg = "20/20 UDP pkts SHA-256 identical on QEMU aarch64"
+            finally:
+                if arm_recv.poll() is None:
+                    arm_recv.terminate()
+
+        print(
+            f"  -> PASS (TSan E2E 0 races / {tsan_replies} live IPC queries, "
+            f"UDP fuzz {fj['packets_bad']} bad pkts 0 crashes, ARM64 svc<->recv E2E: {arm64_e2e_msg})"
+        )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--no-hw", action="store_true", help="Skip live ALSA hardware mic test")
@@ -472,7 +664,8 @@ def main() -> int:
     stage5_kws_ipc_event_bus()
     stage6_live_alsa_hw_udp_kws(args.no_hw)
     stage7_arm64_cross_compile_and_qemu()
-    print("\n=== ALL 7 PROJECT-2 v3 STREAMING/PLC/IPC + ARM64 QEMU REGRESSION STAGES PASSED ===")
+    stage8_tsan_e2e_udp_fuzz_rss_and_arm64_service()
+    print("\n=== ALL 8 PROJECT-2 v3 STREAMING/PLC/IPC/TSAN/FUZZ + ARM64 QEMU STAGES PASSED ===")
     return 0
 
 

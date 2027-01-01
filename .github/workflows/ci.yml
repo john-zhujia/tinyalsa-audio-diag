@@ -26,6 +26,9 @@ jobs:
           cmake -S . -B build-tsan -DENABLE_TSAN=ON && cmake --build build-tsan -j
           setarch $(uname -m) -R ./build-tsan/test_audio_stream_cpp
 
+      - name: Run v1 pure-C audio_diag regression (auto-skips hw:1,0 if absent)
+        run: python3 audio_diag/tests/run_regression.py
+
       - name: Run v3 UDP streaming & Unix IPC end-to-end regression
         run: python3 audio_diag/tests/run_v3_stream_regression.py --no-hw
 
@@ -33,5 +36,7 @@ jobs:
         run: |
           cmake -S . -B build-arm64 -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-aarch64.cmake
           cmake --build build-arm64 -j
-          file build-arm64/libtinyalsa.so build-arm64/audio-diag build-arm64/audio-stream-svc build-arm64/audio-stream-recv
-          qemu-aarch64 -L /usr/aarch64-linux-gnu -E LD_LIBRARY_PATH=build-arm64 ./build-arm64/test_audio_stream_cpp
+          file -L build-arm64/libtinyalsa.so build-arm64/audio-diag build-arm64/audio-stream-svc build-arm64/audio-stream-recv
+          for t in test_wav_writer test_audio_queue test_audio_diag test_audio_stream_cpp; do
+            qemu-aarch64 -L /usr/aarch64-linux-gnu -E LD_LIBRARY_PATH=build-arm64 "./build-arm64/$t"
+          done

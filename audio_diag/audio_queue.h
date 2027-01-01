@@ -21,6 +21,7 @@ typedef enum {
     AUDIO_Q_CLOSED         =  3, /* Graceful EOF/stop (empty after close) or aborted */
     AUDIO_Q_ABORTED        =  4, /* Consumer/system aborted queue immediately */
     AUDIO_Q_STOPPED        =  5, /* External stop predicate fired while waiting */
+    AUDIO_Q_TIMEOUT        =  6, /* Timed pop expired with queue still empty */
     AUDIO_Q_ERR            = -1  /* Invalid argument or OS error */
 } audio_queue_status_t;
 
@@ -108,6 +109,13 @@ int audio_queue_pop(audio_queue_t *q,
                     audio_block_t **out_blk,
                     audio_stop_check_fn stop_fn,
                     void *stop_ctx);
+
+/* Bounded-timeout variant of audio_queue_pop() so consumers servicing an event/IPC bus
+ * never starve control queries while waiting on an empty queue.
+ * Returns AUDIO_Q_OK, AUDIO_Q_TIMEOUT, AUDIO_Q_CLOSED, AUDIO_Q_ABORTED, or AUDIO_Q_ERR. */
+int audio_queue_pop_timed(audio_queue_t *q,
+                          audio_block_t **out_blk,
+                          long timeout_ms);
 
 /* Graceful close by producer: no more pushes; consumer drains remaining queued blocks. */
 void audio_queue_close(audio_queue_t *q);

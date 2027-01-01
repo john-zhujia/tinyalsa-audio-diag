@@ -2,6 +2,7 @@
 
 #include <errno.h>
 #include <string.h>
+#include <unistd.h>
 
 static void put_le16(uint8_t *dst, uint16_t v)
 {
@@ -21,9 +22,19 @@ void wav_pack_header(uint8_t out[WAV_HEADER_BYTES],
                      const audio_format_t *fmt,
                      uint32_t data_bytes)
 {
-    uint16_t block_align = (uint16_t)(fmt->channels * (fmt->bits_per_sample / 8u));
-    uint32_t byte_rate = fmt->sample_rate * (uint32_t)block_align;
-    uint32_t riff_size = data_bytes + (WAV_HEADER_BYTES - 8u);
+    uint16_t block_align;
+    uint32_t byte_rate;
+    uint32_t max_data = UINT32_MAX - (WAV_HEADER_BYTES - 8u);
+    uint32_t clamped_data;
+    uint32_t riff_size;
+
+    if (out == NULL || fmt == NULL) {
+        return;
+    }
+    clamped_data = (data_bytes > max_data) ? max_data : data_bytes;
+    block_align = (uint16_t)(fmt->channels * (fmt->bits_per_sample / 8u));
+    byte_rate = fmt->sample_rate * (uint32_t)block_align;
+    riff_size = clamped_data + (WAV_HEADER_BYTES - 8u);
 
     memcpy(&out[0], "RIFF", 4u);
     put_le32(&out[4], riff_size);
@@ -39,7 +50,7 @@ void wav_pack_header(uint8_t out[WAV_HEADER_BYTES],
     put_le16(&out[34], fmt->bits_per_sample);
 
     memcpy(&out[36], "data", 4u);
-    put_le32(&out[40], data_bytes);
+    put_le32(&out[40], clamped_data);
 }
 
 int wav_writer_open(wav_writer_t *w, const char *path, const audio_format_t *fmt)
@@ -93,9 +104,21 @@ int wav_writer_write(wav_writer_t *w, const void *data, uint32_t frames)
         return -1;
     }
 
-    if (fwrite(data, 1u, (size_t)bytes, w->fp) != (size_t)bytes) {
-        w->last_errno = (errno != 0) ? errno : EIO;
-        return -1;
+    errno = 0;
+    {
+        size_t written = fwrite(data, 1u, (size_t)bytes, w->fp);
+        if (written != (size_t)bytes) {
+            int saved_err = (errno != 0) ? errno : EIO;
+            if (written > 0u) {
+                /* Best-effort rollback on regular files so WAV header matches actual size */
+                (void)fflush(w->fp);
+                if (ftruncate(fileno(w->fp), (off_t)(WAV_HEADER_BYTES + w->bytes_written)) != 0) {
+                    /* Non-regular file (e.g. /dev/full or pipe): preserve original fwrite errno */
+                }
+            }
+            w->last_errno = saved_err;
+            return -1;
+        }
     }
 
     w->frames_written += frames;
@@ -113,6 +136,7 @@ int wav_writer_close(wav_writer_t *w)
     }
 
     wav_pack_header(hdr, &w->fmt, (uint32_t)w->bytes_written);
+    errno = 0;
     if (fseek(w->fp, 0L, SEEK_SET) != 0) {
         w->last_errno = (errno != 0) ? errno : EIO;
         rc = -1;
@@ -124,6 +148,7 @@ int wav_writer_close(wav_writer_t *w)
         rc = -1;
     }
 
+    errno = 0;
     if (fclose(w->fp) != 0 && rc == 0) {
         w->last_errno = (errno != 0) ? errno : EIO;
         rc = -1;

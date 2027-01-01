@@ -12,6 +12,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 namespace audio_svc {
@@ -38,6 +39,9 @@ class WavFileSink final : public IAudioSink {
 public:
     WavFileSink() = default;
     ~WavFileSink() override { finish(); }
+
+    WavFileSink(const WavFileSink &) = delete;
+    WavFileSink &operator=(const WavFileSink &) = delete;
 
     bool open(const std::string &path, const audio_format_t &fmt, std::string *err_out = nullptr);
     const char *name() const noexcept override { return "wav-file"; }
@@ -68,6 +72,9 @@ class UdpAudioStreamSink final : public IAudioSink {
 public:
     UdpAudioStreamSink() = default;
     ~UdpAudioStreamSink() override { finish(); }
+
+    UdpAudioStreamSink(const UdpAudioStreamSink &) = delete;
+    UdpAudioStreamSink &operator=(const UdpAudioStreamSink &) = delete;
 
     bool open(const std::string &dest_ip, uint16_t dest_port, std::string *err_out = nullptr);
     const char *name() const noexcept override { return "udp-stream"; }
@@ -124,8 +131,32 @@ public:
     size_t subscriber_count() const noexcept { return clients_.size(); }
 
 private:
-    struct IpcSession {
+    struct ScopedFd {
         int fd = -1;
+        ScopedFd() noexcept = default;
+        explicit ScopedFd(int raw) noexcept : fd(raw) {}
+        ~ScopedFd() noexcept { reset(); }
+        ScopedFd(const ScopedFd &) = delete;
+        ScopedFd &operator=(const ScopedFd &) = delete;
+        ScopedFd(ScopedFd &&o) noexcept : fd(o.fd) { o.fd = -1; }
+        ScopedFd &operator=(ScopedFd &&o) noexcept {
+            if (this != &o) {
+                reset();
+                fd = o.fd;
+                o.fd = -1;
+            }
+            return *this;
+        }
+        void reset(int nfd = -1) noexcept {
+            if (fd == nfd) return;
+            if (fd >= 0) ::close(fd);
+            fd = nfd;
+        }
+        int get() const noexcept { return fd; }
+    };
+
+    struct IpcSession {
+        ScopedFd fd;
         std::string rx_buf;
         std::deque<std::string> tx_queue;
         size_t tx_offset = 0;
@@ -135,6 +166,8 @@ private:
     void enqueue_line(IpcSession &sess, std::string line);
 
     std::string sock_path_;
+    std::string lock_path_;
+    int lock_fd_ = -1;
     int listen_fd_ = -1;
     bool path_created_ = false;
     StatusProvider status_cb_;
@@ -142,6 +175,7 @@ private:
     uint64_t events_published_ = 0;
     uint64_t status_queries_served_ = 0;
     uint64_t ipc_slow_drops_ = 0;
+    uint64_t ipc_clients_rejected_ = 0;
 };
 
 } // namespace audio_svc

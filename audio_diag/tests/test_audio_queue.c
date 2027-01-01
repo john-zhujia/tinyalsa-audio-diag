@@ -283,6 +283,31 @@ static int test_stop_predicate_wakes_blocked_producer(void)
     return 0;
 }
 
+static int test_pop_timed_empty_then_ready(void)
+{
+    audio_queue_t q;
+    audio_block_t *blk = NULL;
+    audio_block_t *in_blk = NULL;
+
+    EXPECT_EQ(audio_queue_init(&q, 2u, 64u, QUEUE_FULL_DROP_NEWEST), 0, "init timed");
+    /* Empty open queue must return AUDIO_Q_TIMEOUT after bounded wait */
+    EXPECT_EQ(audio_queue_pop_timed(&q, &blk, 15L), AUDIO_Q_TIMEOUT, "timed pop empty timeout");
+    EXPECT_EQ(blk == NULL, 1, "out_blk NULL on timeout");
+
+    in_blk = audio_queue_acquire(&q);
+    in_blk->frames = 16u;
+    in_blk->seq = 77u;
+    EXPECT_EQ(audio_queue_push(&q, in_blk, NULL, NULL), AUDIO_Q_OK, "push timed");
+    EXPECT_EQ(audio_queue_pop_timed(&q, &blk, 50L), AUDIO_Q_OK, "timed pop ok");
+    EXPECT_EQ(blk->seq, 77u, "timed pop seq");
+    audio_queue_release(&q, blk);
+
+    audio_queue_close(&q);
+    EXPECT_EQ(audio_queue_pop_timed(&q, &blk, 15L), AUDIO_Q_CLOSED, "timed pop closed");
+    audio_queue_destroy(&q);
+    return 0;
+}
+
 int main(void)
 {
     if (test_init_validation_and_pool_recycle() != 0) return 1;
@@ -290,7 +315,8 @@ int main(void)
     if (test_drop_oldest_policy() != 0) return 1;
     if (test_block_policy_multithread_and_abort_wakeup() != 0) return 1;
     if (test_stop_predicate_wakes_blocked_producer() != 0) return 1;
+    if (test_pop_timed_empty_then_ready() != 0) return 1;
 
-    printf("ALL audio_queue tests PASSED! (5/5 suites)\n");
+    printf("ALL audio_queue tests PASSED! (6/6 suites)\n");
     return 0;
 }

@@ -12,6 +12,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <thread>
+#include <type_traits>
 #include <unistd.h>
 #include <vector>
 
@@ -123,6 +124,12 @@ void test_udp_sink_and_ipc_bus() {
         IpcEventBus bus;
         assert(bus.start(spath, []() { return std::string("{\"ok\":true,\"rss_kb\":1234}"); }, &err));
 
+        // Second bus instance on the same path MUST fail cleanly via flock without hijacking bus #1
+        IpcEventBus bus2;
+        std::string err2;
+        assert(!bus2.start(spath, []() { return std::string("{}"); }, &err2));
+        assert(err2.find("already owns") != std::string::npos);
+
         int cfd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
         assert(cfd >= 0);
         struct sockaddr_un uaddr {};
@@ -156,12 +163,84 @@ void test_udp_sink_and_ipc_bus() {
     std::cout << "[PASS] test_udp_sink_and_ipc_bus (fragmented IPC reassembly verified)\n";
 }
 
+void test_round4_proto_security_and_limits() {
+    // 1. Compile-time Rule-of-Five guarantee (non-copyable sinks prevent double fclose/close UB)
+    static_assert(!std::is_copy_constructible<WavFileSink>::value, "WavFileSink must be non-copyable");
+    static_assert(!std::is_copy_assignable<WavFileSink>::value, "WavFileSink must be non-copy-assignable");
+    static_assert(!std::is_copy_constructible<UdpAudioStreamSink>::value, "UdpAudioStreamSink must be non-copyable");
+    static_assert(!std::is_copy_assignable<UdpAudioStreamSink>::value, "UdpAudioStreamSink must be non-copy-assignable");
+
+    // 2. CRITICAL-2 defense: crafted valid-CRC UDP packet with inflated frames=65535 & payload_bytes=2
+    // MUST be rejected with BadLength so receiver NEVER reads past packet buffer!
+    {
+        std::vector<uint8_t> evil(kStreamOverhead + 2u, 0u);
+        put_be16(evil.data() + 0, kStreamMagic);
+        evil[2] = kStreamVersion;
+        evil[3] = 0; // data packet
+        put_be32(evil.data() + 4, 1);
+        put_be64(evil.data() + 8, 0x8000000000000000ULL); // also tests crafted INT64_MIN timestamp
+        put_be32(evil.data() + 16, 16000);
+        put_be16(evil.data() + 20, 8);     // 8 channels
+        put_be16(evil.data() + 22, 32);    // 32-bit
+        put_be16(evil.data() + 24, 65535); // claims 2 MB frames!
+        put_be16(evil.data() + 26, 2);     // actual payload only 2 bytes!
+        uint16_t crc = crc16_ccitt_false(evil.data(), kStreamHeaderBytes + 2u);
+        put_be16(evil.data() + kStreamHeaderBytes + 2u, crc);
+
+        AudioPacketHeader dh {};
+        assert(decode_audio_packet(evil.data(), evil.size(), dh, nullptr) == PacketDecodeStatus::BadLength);
+
+        // Also reject invalid format (channels=0)
+        put_be16(evil.data() + 20, 0);
+        crc = crc16_ccitt_false(evil.data(), kStreamHeaderBytes + 2u);
+        put_be16(evil.data() + kStreamHeaderBytes + 2u, crc);
+        assert(decode_audio_packet(evil.data(), evil.size(), dh, nullptr) == PacketDecodeStatus::BadFormat);
+    }
+
+    // 3. LatencySeries(0) must clamp capacity to >=1 (no SIGFPE / OOB write)
+    {
+        LatencySeries zero_cap(0);
+        zero_cap.record(120);
+        zero_cap.record(240);
+        auto s = zero_cap.summarize();
+        assert(s.count == 2 && s.max_us == 240.0);
+    }
+
+    // 4. IpcEventBus exact STATUS matching + flood rate limit (<=1 STATUS per client per tick)
+    {
+        std::string spath = "/tmp/test_audio_r4_ipc_" + std::to_string(::getpid()) + ".sock";
+        IpcEventBus bus;
+        std::string err;
+        assert(bus.start(spath, []() { return std::string("{\"ok\":true}"); }, &err));
+
+        int cfd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        assert(cfd >= 0);
+        struct sockaddr_un uaddr {};
+        uaddr.sun_family = AF_UNIX;
+        std::strncpy(uaddr.sun_path, spath.c_str(), sizeof(uaddr.sun_path) - 1);
+        int rc = ::connect(cfd, reinterpret_cast<struct sockaddr *>(&uaddr), sizeof(uaddr));
+        assert(rc == 0 || errno == EINPROGRESS);
+
+        bus.poll_once();
+        const char *flood = "NOT_STATUS\nSTATUS\nSTATUS\nSTATUS\n";
+        assert(::send(cfd, flood, std::strlen(flood), 0) == static_cast<ssize_t>(std::strlen(flood)));
+        bus.poll_once();
+        // NOT_STATUS ignored; 3 pipelined STATUS capped to 1 reply per tick to protect RT audio!
+        assert(bus.status_queries_served() == 1);
+        ::close(cfd);
+        bus.stop();
+    }
+
+    std::cout << "[PASS] test_round4_proto_security_and_limits\n";
+}
+
 } // namespace
 
 int main() {
     test_stream_packet_proto();
     test_latency_profiler_threaded();
     test_udp_sink_and_ipc_bus();
+    test_round4_proto_security_and_limits();
     std::cout << "ALL C++17 AUDIO STREAMING & IPC UNIT TESTS PASSED\n";
     return 0;
 }

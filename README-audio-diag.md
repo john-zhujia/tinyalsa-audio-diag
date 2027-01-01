@@ -141,12 +141,12 @@ python3 audio_diag/tests/run_kws_benchmark.py
 
 ```bash
 ./build/audio-diag --backend alsa --card 1 --device 0 \
-  --rate 48000 --channels 2 --bits 16 --duration-ms 3000 \
+  --rate 48000 --channels 2 --bits 16 --duration-ms 1500 \
   --queue-cap 8 --kws-model models/kws_dscnn_int8.onnx --kws-stride-ms 200 --kws-verbose \
   --out-wav /tmp/live_kws.wav --csv /tmp/live_kws.csv
 ```
 
-实测 1.5 s 真机录满 `72,000` 帧，`device_xruns=0`、`app_dropped=0`，INT8 平均单次耗时 **`1.306 ms`**（最大 `1.516 ms`）。
+实测 1.5 s 真机录满 `72,000` 帧，`device_xruns=0`、`app_dropped=0`，INT8 平均单次耗时 **`1.31–1.52 ms`**。
 
 ---
 
@@ -164,21 +164,21 @@ python3 audio_diag/tests/run_kws_benchmark.py
 
 | 新增模块 | 文件 | 核心能力 |
 | --- | --- | --- |
-| **私有实时音频流协议** | `audio_diag/cpp/audio_stream_proto.hpp` | 28 字节显式大端定长头（Magic `0xA15A`、Ver、Flags/EOS、uint32 `seq`、uint64 `CLOCK_MONOTONIC` 微秒时间戳、音频格式）+ 尾部 CRC-16/CCITT-FALSE，零结构体强转 |
-| **Strategy 策略消费管道 & IPC 总线** | `audio_diag/cpp/pipeline_sinks.hpp/.cpp` | `IAudioSink` 多态接口（`WavFileSink` + 非阻塞 `UdpAudioStreamSink` 隔离第四层错误 `net_dropped_packets`）；`IpcEventBus`（Unix Domain Socket）实时广播 KWS 唤醒 JSON 事件并响应 `STATUS` 查询 |
-| **微秒级延迟抖动 & 内存剖析** | `audio_diag/cpp/latency_profiler.hpp` | 有界环形 `LatencySeries` 线程安全统计采集周期抖动 `capture_jitter`、入队等待 `queue_wait`、消费执行 `sink_exec` 与端到端 `e2e` 的 **avg/P50/P95/P99/Max** + `/proc/self/status` `VmRSS` |
-| **推流服务 & 质量诊断接收端** | `audio_diag/cpp/audio_stream_svc_main.cpp`、`audio_diag/cpp/audio_stream_recv_main.cpp` | `audio-stream-svc` 一体化采集/推流/KWS/IPC 服务 + `audio-stream-recv` 收包端（丢包/乱序/坏 CRC 检测 + 网络延迟 P99 + WAV 重建校验） |
-| **ARM64 交叉编译 & 工程化** | `cmake/toolchain-aarch64.cmake`、`deploy/audio-stream-svc.service`、`.github/workflows/ci.yml` | 自动隔离宿主机 x86 ORT 库实现干净 ARM64 交叉编译 + `systemd` 托管配置 + GitHub Actions CI |
+| **私有实时音频流协议** | `audio_diag/cpp/audio_stream_proto.hpp` | 28 字节显式大端定长头（Magic `0xA15A`、Ver、Flags/EOS、uint32 `seq`、uint64 `CLOCK_MONOTONIC` 微秒时间戳、音频格式）+ 尾部 CRC-16/CCITT-FALSE；解码端强制校验载荷几何守恒（`frames × channels × (bits/8) == payload_bytes`）根治畸形包堆越界读 |
+| **Strategy 策略消费管道 & IPC 总线** | `audio_diag/cpp/pipeline_sinks.hpp/.cpp` | `IAudioSink` 多态接口（禁拷贝 Rule of Five，`WavFileSink` 严格校验 close/header 回填错误 + 非阻塞 `UdpAudioStreamSink` 隔离第四层错误 `net_dropped_packets`）；`IpcEventBus`（`flock` 防多实例劫持、`0600` 权限、RAII fd、单 tick 限流防实时音频线程被 `STATUS` 洪泛饿死）广播 KWS 唤醒 JSON 与响应 `STATUS` |
+| **微秒级延迟抖动 & 内存剖析** | `audio_diag/cpp/latency_profiler.hpp` | 有界环形 `LatencySeries`（锁外预留容量零 RT 锁内堆分配）统计采集抖动 `capture_jitter`、入队等待 `queue_wait`、I/O 消费 `sink_exec`、纯推流端到端 `io_e2e` 与含 KWS 全链路 `e2e` 的 **avg/P50/P95/P99/Max** + `/proc/self/status` `VmRSS` |
+| **推流服务 & 质量诊断接收端** | `audio_diag/cpp/audio_stream_svc_main.cpp`、`audio_diag/cpp/audio_stream_recv_main.cpp` | `audio-stream-svc`（`audio_queue_pop_timed` 空队列不饿死 IPC、`SA_RESTART` + lock-free 信号 + RAII 线程守卫）+ `audio-stream-recv`（RFC 1982 32 位模差分支持序号回绕、有界 PLC、无符号延迟差、WAV 写错显式报错） |
+| **ARM64 交叉编译 & 工程化** | `cmake/toolchain-aarch64.cmake`、`deploy/audio-stream-svc.service`、`.github/workflows/ci.yml` | 自动隔离宿主机 x86 ORT 库 + `$ORIGIN` `INSTALL_RPATH` 实现干净 ARM64 交叉编译 + `systemd` 托管 + GitHub Actions CI |
 
-### v3 一键 7 阶段回归与实测结果
+### v3 一键 8 阶段回归与实测结果
 
 ```bash
 python3 audio_diag/tests/run_v3_stream_regression.py
 ```
 
-实测数据（Standard + ASan/UBSan + `setarch -R` TSan 三构建全绿，0 竞态 0 泄漏）：
-- **UDP 私有协议推流端到端保真**：`30/30` 包零丢失，收发两端 WAV **SHA-256 逐比特一致**，采集抖动 `P95 = 27.2 μs`，UDP 网络延迟 `P95 = 185.6 μs`；
-- **UDP 故障代理压测 + 有界 PLC 静音补偿**：通过本地 UDP 故障代理注入丢包（`seq=5,6,15`）+ 乱序（`seq=10/11` 倒置）+ 1 比特翻转坏 CRC（`seq=20`），接收端精准检出 `packets_bad=1`、`packets_out_of_order=1`、`packets_lost=5`，插入 `1,600` 帧静音补偿使输出 WAV 精确保持 **`9,600/9,600` 帧（0 时长漂移）**，ASan/UBSan 全绿；
-- **端侧 INT8 KWS + 异步半包 Unix Socket IPC**：支持半包命令拼装（`"STA"`+`"TUS\n"`）与有界发送队列防慢订阅者阻塞；独立客户端实时拿到 `STATUS` 与 **5 条真实 `yes` 唤醒 JSON 事件**（INT8 平均 `1.35 ms`，`VmRSS = 32.0 MB`）；
-- **真机麦克风 `hw:1,0`（48 kHz 立体声）全链路实测**：采集 `59,392` 帧、UDP 推送 `58/58` 包（0 丢包），**四层错误全 0**（`device_xruns=0`, `app_dropped=0`, `net_dropped=0`, `file_write_errors=0`），真机采集抖动 **`P95 = 38.4 μs`**、端到端 **`P95 = 150.9 μs`**、INT8 KWS 平均 **`1.35 ms`**、`VmRSS = 32.1 MB`；
-- **ARM64 交叉编译与 QEMU 真指令执行**：经 `aarch64-rpi3-linux-gnu-g++ 13.4.0` 编译 8 个 `ARM aarch64` ELF 产物，并在 `qemu-aarch64-static` 下**真实执行跑通全部 4 组 ARM64 C99/C++17 单元测试 + ARM64 `audio-diag` 端到端 WAV 录制校验**。
+实测数据（Standard + ASan/UBSan + `setarch -R` TSan 三构建全绿，0 竞态 0 泄漏；注：TSan 构建自动排除第三方预编译 ORT 库，覆盖全部自研 C/C++ 双线程与 IPC 路径）：
+- **UDP 私有协议推流端到端保真**：`30/30` 包零丢失，收发两端 WAV **SHA-256 逐比特一致**，采集抖动 `P95 = 10.6 μs`，UDP 网络延迟 `P95 = 154.8 μs`；
+- **UDP 故障代理压测 + 有界 PLC 静音补偿**：通过本地 UDP 故障代理注入丢包（`seq=5,6,15`）+ 乱序（`seq=10/11` 倒置）+ 1 比特翻转坏 CRC（`seq=20`）；因无 jitter buffer，收到 `seq=11` 即判定 `seq=10` 缺失并补静音、后续迟到 `seq=10` 记 `packets_out_of_order=1` 不重复写盘，精准检出 `packets_bad=1`、`packets_lost=5`，插入 `1,600` 帧静音补偿使输出 WAV 精确保持 **`9,600/9,600` 帧（0 时长漂移）**，ASan/UBSan 全绿；
+- **端侧 INT8 KWS + 异步半包 Unix Socket IPC**：支持半包命令拼装（`"STA"`+`"TUS\n"`）与有界发送队列防慢订阅者阻塞；独立客户端实时拿到 `STATUS` 与 **5 条真实 `yes` 唤醒 JSON 事件**（INT8 均值 `1.24 ms`，`VmRSS = 32.1 MiB`）；
+- **真机麦克风 `hw:1,0`（48 kHz 立体声，2.2 s 稳态全链路实测）**：采集 `107,520` 帧、UDP 推送 `105/105` 包（0 丢包），**四层错误全 0**（`device_xruns=0`, `app_dropped=0`, `net_dropped=0`, `file_write_errors=0`），真机采集抖动 **`P95 = 26.8 μs`**、纯推流 I/O 端到端 **`io_e2e P95 = 118.4 μs`**、含 7 次稳态 INT8 KWS 推理全链路 **`full_e2e P95 = 1.55 ms`**（`kws_avg = 1.56 ms`）、`VmRSS = 32.1 MiB`；
+- **TSan 全链路并发 + 畸形包/32 位回绕 Fuzz + ARM64 QEMU 双端推流实测**：Stage 8 跑通 `build-tsan/audio-stream-svc` 持续并发 `STATUS` 轰炸（0 数据竞争 / 30 次实时响应）、`151` 个畸形及合法-CRC 越界载荷攻击包 + `0xFFFFFFFE → 0x00000000` 32 位序号回绕压测（ASan/UBSan 0 崩溃），经 `aarch64-rpi3-linux-gnu-g++ 13.4.0` 编译 8 个 `ARM aarch64` ELF 产物，并在 `qemu-aarch64-static` 下**真实跑通全部 4 组单测、`audio-diag` WAV 录制以及 `audio-stream-svc ↔ audio-stream-recv` 20/20 包端到端推流（SHA-256 一致）**。

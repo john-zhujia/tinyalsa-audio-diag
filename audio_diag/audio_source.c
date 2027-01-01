@@ -7,6 +7,17 @@
 #define ALSA_WAIT_TIMEOUT_MS 100
 #define PACE_SLICE_NS        20000000L /* 20 ms interruptible pacing slice */
 
+static void format_errno_msg(int errnum, char *buf, size_t cap)
+{
+    if (buf == NULL || cap == 0u) {
+        return;
+    }
+    buf[0] = '\0';
+    if (strerror_r(errnum, buf, cap) != 0) {
+        snprintf(buf, cap, "errno=%d", errnum);
+    }
+}
+
 static void ts_add_ns(struct timespec *ts, int64_t add_ns)
 {
     int64_t total_ns = (int64_t)ts->tv_nsec + add_ns;
@@ -131,9 +142,11 @@ int audio_source_open_file(audio_source_t *src,
 
     src->fp = fopen(path, "rb");
     if (src->fp == NULL) {
+        char ebuf[128];
         src->last_errno = errno;
+        format_errno_msg(src->last_errno, ebuf, sizeof(ebuf));
         snprintf(src->last_error_msg, sizeof(src->last_error_msg),
-                 "fopen('%s') failed: %s", path, strerror(src->last_errno));
+                 "fopen('%s') failed: %s", path, ebuf);
         return -1;
     }
 
@@ -180,11 +193,15 @@ static int read_alsa_once(audio_source_t *src,
                 }
                 return AUDIO_READ_XRUN;
             }
-            src->device_read_errors++;
-            src->last_errno = err;
-            snprintf(src->last_error_msg, sizeof(src->last_error_msg),
-                     "pcm_wait failed: %s (%d)", strerror(err), err);
-            return AUDIO_READ_ERR;
+            {
+                char ebuf[128];
+                src->device_read_errors++;
+                src->last_errno = err;
+                format_errno_msg(err, ebuf, sizeof(ebuf));
+                snprintf(src->last_error_msg, sizeof(src->last_error_msg),
+                         "pcm_wait failed: %s (%d)", ebuf, err);
+                return AUDIO_READ_ERR;
+            }
         }
 
         rret = pcm_readi(src->pcm, buf, max_frames);
@@ -227,21 +244,31 @@ static int read_file_once(audio_source_t *src,
                           audio_stop_check_fn stop_fn,
                           void *stop_ctx)
 {
-    size_t want_bytes = (size_t)max_frames * (size_t)src->bytes_per_frame;
+    size_t want_bytes;
     size_t got_bytes;
     uint32_t got_frames;
 
+    if (src->bytes_per_frame == 0u ||
+        (size_t)max_frames > (SIZE_MAX / (size_t)src->bytes_per_frame)) {
+        src->device_read_errors++;
+        src->last_errno = EINVAL;
+        return AUDIO_READ_ERR;
+    }
+    want_bytes = (size_t)max_frames * (size_t)src->bytes_per_frame;
     if (stop_fn != NULL && stop_fn(stop_ctx)) {
         return AUDIO_READ_STOP;
     }
 
+    errno = 0;
     got_bytes = fread(buf, 1u, want_bytes, src->fp);
     if (got_bytes == 0u) {
         if (ferror(src->fp)) {
+            char ebuf[128];
             src->device_read_errors++;
             src->last_errno = (errno != 0) ? errno : EIO;
+            format_errno_msg(src->last_errno, ebuf, sizeof(ebuf));
             snprintf(src->last_error_msg, sizeof(src->last_error_msg),
-                     "file input fread failed: %s", strerror(src->last_errno));
+                     "file input fread failed: %s", ebuf);
             return AUDIO_READ_ERR;
         }
         return AUDIO_READ_EOF;

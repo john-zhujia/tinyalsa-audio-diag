@@ -39,7 +39,7 @@
   wav_writer.c (44B显式小端WAV头回填)      audio_diag.c (三层错误分类 + CSV 报告)
 ```
 
-### 按这个顺序读源码（核心自研 C 代码约 950 行，1 小时读通）
+### 按这个顺序读源码（v1 核心库约 1,090 行、含主程序约 1,970 行；含 v2 KWS 共约 2,680 行纯 C99）
 
 | 阅读顺序 | 文件 | 重点看什么 |
 | --- | --- | --- |
@@ -159,7 +159,7 @@ $$\text{input\_frames} = \text{written\_frames} + \text{app\_dropped\_frames} + 
 ## 四、面试官高频追问 & 标准答法（10 题）
 
 1. **Q：为什么用 `pthread_mutex + condvar` 而不用无锁环形队列（Lock-Free SPSC）？**
-   - **答**：本项目消费者在空闲时需要**阻塞等待**（不空转吃 CPU），且支持 `block` 满队列背压和异常 `abort` 唤醒，条件变量天然支持阻塞与唤醒语义；同时因为音频块是 4 KB（21 ms/块，每秒仅 ~47 次锁操作），互斥锁竞争开销几乎为零，代码可读性和 TSan 可验证性远高于手写内存序无锁队列。只有在微秒级高频（数十万次/秒）且不允许系统调用的场景下才优先用无锁 SPSC。
+   - **答**：本项目消费者在空闲时需要**阻塞等待**（不空转吃 CPU），且支持 `block` 满队列背压和异常 `abort` 唤醒，条件变量天然支持阻塞与唤醒语义；同时因为音频块是 4 KB（21 ms/块，47 块/s、每块 `acquire/push/pop/release` 共 ~188 次极短临界区锁操作），互斥锁竞争开销几乎为零，代码可读性和 TSan 可验证性远高于手写内存序无锁队列。只有在微秒级高频（数十万次/秒）且不允许系统调用的场景下才优先用无锁 SPSC。
 
 2. **Q：为什么条件变量一定要用 `while` 检查条件，而不能用 `if`？**
    - **答**：POSIX 允许条件变量出现**虚假唤醒（Spurious Wakeup）**，而且我们使用了有界 `pthread_cond_timedwait`（超时返回 `ETIMEDOUT` 时条件可能仍不满足），以及广播唤醒时多个等待条件变化。用 `while (q->count == 0 && !q->closed && !q->aborted)` 才能保证唤醒后不变量一定成立。
@@ -211,7 +211,7 @@ hw:1,0 (48kHz stereo S16_LE) ─▶ 纯C下混+3:1抽取 (audio_kws.c) ─▶ 16
 2. **为什么选 DS-CNN（深度可分离卷积）而不是标准 CNN / Transformer？**
    - `DepthwiseConv2d(3×3) + PointwiseConv2d(1×1)` 把标准 3×3 卷积的计算量与参数量压缩约 8–9 倍。我们 96 通道 4 层 DS-CNN 仅 **47,054 参数**，在 Google Speech Commands v0.02 官方测试集（`N=4,962`，12 类）上拿到 **95.51%** 测试准确率，且全部是标准 `Conv/ReLU/AvgPool/Gemm` 算子，对 INT8 量化极其友好。
 3. **静态 INT8（QDQ）量化怎么做的？实测体积、精度和提速多少？**
-   - 不是盲目动态量化，而是先 `quant_pre_process` 做图优化/形状推理，再用 12 类分层抽样的 **500 条真实校验集样本**做 **Static INT8 QDQ 校准**（激活 `QUInt8`、权值逐通道 `QInt8`）。
+   - 不是盲目动态量化，而是先 `quant_pre_process` 做图优化/形状推理，再用 12 类分层抽样的 **504 条真实校验集样本（12 类 × 42 条）**做 **Static INT8 QDQ 校准**（激活 `QUInt8`、权值逐通道 `QInt8`）。
    - **实测结果**：体积从 **184.67 KB → 77.87 KB（压缩 2.37×）**，测试集准确率 **95.51% → 93.87%（仅降 1.64 pp）**；单核 C 端全链路推理（含 Log-Mel）从 **1.455 ms → 1.283 ms**（纯推理核在压测下从 `0.43 ms → 0.35 ms`，提速约 **19%–24%**）。
    - **真实排错细节**：量化时观察到 `in_bn.weight` 提示 1D 权值跳过 per-channel 轴；若要进一步把 1.64 pp 精度损失压回 `< 0.3 pp`，下一步方向是做 **QAT（量化感知训练）** 或把 `in_bn` 显式折叠进首层卷积。
 4. **怎么用队列模型量化“推理耗时引发丢块的拐点”？**
@@ -252,12 +252,17 @@ ALSA hw:1,0 / File ─▶ audio_queue (capacity+2 零拷贝块池) ─▶ Consum
                                                               └── LatencyProfiler (jitter / queue_wait / sink / e2e P95/P99 + VmRSS)
 ```
 
-### 2. v3 高频面试追问 4 核心点（对标影石/OBSBOT/WYZE/拓竹/大漠大/小鹏）
-1. **为什么实时音频流用 UDP 私有协议而不用 TCP？怎么查丢包乱序并保证时长不漂移？**
-   - TCP 丢包重传会触发队头阻塞（HOL Blocking）拉高音频卡顿延迟；我们手写 28 字节大端头（`0xA15A` + `seq` + `capture_ts_us` + 格式 + 尾部 CRC16），UDP 设 `SOCK_NONBLOCK | MSG_DONTWAIT`，把网络发送失败隔离到**第四层错误 `net_dropped_packets`**，绝不反压阻塞音频采集；`audio-stream-recv` 通过 `expected_seq` 精确检测丢包与乱序并加入**有界 PLC 静音补偿**（单次封顶 50 包防大序号跳变写爆磁盘，迟到乱序包不重复写盘）。环回实测 **30/30 包零丢失 WAV SHA-256 逐比特一致**；UDP 故障代理注入丢包+乱序+坏 CRC 实测输出 WAV 精确保持 **`9,600/9,600` 帧零时长漂移**。
-2. **微秒级抖动与 P99 Profiling 怎么保证长期运行不内存泄漏？**
-   - 采集抖动为 `|实际块间隔 - 理论周期|`（如 48 kHz / 1024 帧 = 21,333 μs），`LatencySeries` 采用固定上限（8,192 槽）环形覆写 + 互斥锁快照，并配合 `/proc/self/status` `VmRSS` 监控内存占用；真机 `hw:1,0` 实测采集抖动 `P95 = 38.4 μs`、端到端 `P95 = 150.9 μs`、`VmRSS = 32.1 MB`。
-3. **Unix Domain Socket IPC 总线如何处理半包命令与客户端异常崩溃？**
-   - 为每个 IPC 客户端维护独立 `IpcSession`（`rx_buf` 拼装半包如 `"STA"`+`"TUS\n"` + 4 KB 长度保护，有界 `tx_queue` + `tx_offset` 防慢订阅者阻塞或破坏半行 JSON），忽略 `SIGPIPE` + `MSG_DONTWAIT | MSG_NOSIGNAL`，遇断开或 `EPIPE` 立即关闭摘除；实测独立客户端分片查询 `STATUS` 并实时收到 5 条真实 `yes` 唤醒事件。
-4. **ARM64 交叉编译如何规避第三方 x86 动态库冲突并实测验证？**
-   - 在 `CMakeLists.txt` 里通过 `NOT CMAKE_CROSSCOMPILING` 自动屏蔽宿主机 x86 `libonnxruntime.so`，使用 `cmake/toolchain-aarch64.cmake` 一键编出 8 个 `ARM aarch64` ELF 产物，并通过 `qemu-aarch64-static -L <sysroot>` 在 ARM64 指令集下**真实跑通全部 4 组 C99/C++17 单元测试与 `audio-diag` 端到端录制**。
+### 2. v3 高频面试追问 5 核心点（对标影石/OBSBOT/WYZE/拓竹/大漠大/小鹏）
+1. **为什么实时音频流用 UDP 私有协议而不用 TCP？怎么防畸形包越界、32 位回绕与时长漂移？**
+   - TCP 丢包重传会触发队头阻塞（HOL Blocking）拉高音频卡顿延迟；我们手写 28 字节大端头（`0xA15A` + `seq` + `capture_ts_us` + 格式 + 尾部 CRC16），UDP 设 `SOCK_NONBLOCK | MSG_DONTWAIT`，把网络发送失败隔离到**第四层错误 `net_dropped_packets`**，绝不反压阻塞音频采集；
+   - **安全与回绕硬化**：解码端强制校验 `frames × channels × (bits/8) == payload_bytes` 且范围合法，彻底杜绝攻击者伪造合法 CRC + `frames=65535, payload=2` 触发接收端 `fwrite()` 堆越界读；接收端采用 **RFC 1982 模 32 位有符号差分** `int32_t(hdr.seq - expected_seq)` 正确处理 `0xFFFFFFFF → 0` 回绕，用无符号差分算网络延迟防 `INT64_MIN` 溢出 UB，并用**有界 PLC 静音补偿**（单次封顶 50 包防大跳变写爆磁盘，迟到乱序包不重复写盘）。环回实测 **30/30 包零丢失 WAV SHA-256 一致**；故障代理注入丢包+乱序+坏 CRC 精确保持 **`9,600/9,600` 帧零时长漂移**。
+2. **微秒级抖动与 P99 Profiling 怎么避免“KWS 预热窗口假象”和锁内分配抖动？**
+   - 采集抖动为 `|实际块间隔 - 理论周期|`（如 48 kHz / 1024 帧 = 21,333 μs），`LatencySeries` 采用固定上限（8,192 槽）环形覆写，并在 `summarize()` **持锁前 `reserve(cap_)`** 避免在实时采集锁内做堆分配；
+   - 同时显式拆分 **`io_e2e`（纯采集+队列+WAV/UDP 推流路径）** 与 **`e2e`（含同步 KWS 推理的全消费路径）**，彻底消除 KWS 1 秒预热窗口导致 P95 看起来低于单次推理耗时的口径偏差！真机 `hw:1,0`（2.2 s 稳态）实测采集抖动 **`P95 = 26.8 μs`**、纯 I/O 端到端 **`io_e2e P95 = 118.4 μs`**、含 7 次稳态 INT8 KWS 全链路 **`full_e2e P95 = 1.55 ms`**（`kws_avg = 1.56 ms`）、`VmRSS = 32.1 MiB`。
+3. **非阻塞 Unix Domain Socket IPC 总线如何防实时音频线程被饿死 & 防多实例抢占？**
+   - 消费者主循环改用有界超时 **`audio_queue_pop_timed(..., 25 ms)`**，即使队列为空也保持 ≥40 Hz 响应 `STATUS`；`IpcEventBus` 绑定前先对 `<sock>.lock` 加 `flock(LOCK_EX | LOCK_NB)` 防双实例 `unlink()` 劫持并 `chmod 0600`，用 RAII `ScopedFd` 托管会话，严格限制最大连接数（16）与单 tick 每客户端最多 `4` 次 `recv` / `1` 次 `STATUS` 计算，杜绝恶意 `STATUS\n` 洪泛饿死实时音频采集线程；并严格精确匹配 `cmd == "STATUS"`。
+4. **多线程同步、`SA_RESTART` 与纯 C 音频核安全加固**：
+   - 线程间退出原因 `exit_reason` 加锁并保致命错误优先（防止正常 `eof` 覆盖 `write_error`），信号处理采用无锁 `std::atomic<int>` + `SA_RESTART` 防止优雅 `SIGINT` 打断 `fwrite/fread` 变成假 I/O 错，外加 `ScopedProducerJoiner` 异常安全守卫；
+   - 纯 C 队列 `audio_queue_push()` 在**解锁后**才调用 `stop_fn` 消除潜在锁序反转死锁；`audio_kws.c` 增加 ONNX 输出张量类型/维度校验、字节级对齐无关/端序无关采样提取、环形延迟缓冲与堆上 `qsort` 防嵌入式小栈溢出；经 **TSan 全链路 E2E（0 竞态 / 30 次实时 IPC 压测）**验证（注：TSan 排除预编译 ORT 第三方库）。
+5. **ARM64 交叉编译与 QEMU 双端真指令实测**：
+   - 在 `CMakeLists.txt` 中通过 `NOT CMAKE_CROSSCOMPILING` 自动屏蔽宿主机 x86 `libonnxruntime.so` 并设置 `$ORIGIN` `INSTALL_RPATH`，使用 `cmake/toolchain-aarch64.cmake` 一键编出 8 个 `ARM aarch64` ELF 产物，在 `qemu-aarch64-static -L <sysroot>` 下**真实跑通全部 4 组单测、`audio-diag` WAV 录制，以及 ARM64 `audio-stream-svc ↔ audio-stream-recv` 20/20 包端到端 UDP 推流（WAV SHA-256 逐比特一致）**。

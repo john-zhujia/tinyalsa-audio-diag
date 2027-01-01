@@ -205,15 +205,25 @@ int audio_queue_push(audio_queue_t *q,
             recycle_locked(q, oldest);
             status = AUDIO_Q_DROPPED_OLDEST;
         } else {
-            /* QUEUE_FULL_BLOCK: bounded CLOCK_MONOTONIC wait so SIGINT/abort wakes cleanly */
+            /* QUEUE_FULL_BLOCK: bounded CLOCK_MONOTONIC wait so SIGINT/abort wakes cleanly.
+             * Invoke stop_fn OUTSIDE q->mutex to eliminate any lock-inversion hazard. */
             q->stats.blocked_pushes++;
             while (q->count == q->capacity && !q->closed && !q->aborted) {
-                if (stop_fn != NULL && stop_fn(stop_ctx)) {
-                    q->stats.discarded_on_abort_blocks++;
-                    q->stats.discarded_on_abort_frames += blk->frames;
-                    recycle_locked(q, blk);
+                if (stop_fn != NULL) {
+                    int should_stop;
                     pthread_mutex_unlock(&q->mutex);
-                    return AUDIO_Q_STOPPED;
+                    should_stop = stop_fn(stop_ctx);
+                    pthread_mutex_lock(&q->mutex);
+                    if (should_stop && q->count == q->capacity && !q->closed && !q->aborted) {
+                        q->stats.discarded_on_abort_blocks++;
+                        q->stats.discarded_on_abort_frames += blk->frames;
+                        recycle_locked(q, blk);
+                        pthread_mutex_unlock(&q->mutex);
+                        return AUDIO_Q_STOPPED;
+                    }
+                    if (q->count < q->capacity || q->closed || q->aborted) {
+                        break;
+                    }
                 }
                 struct timespec ts;
                 add_ms_monotonic(&ts, AUDIO_Q_WAIT_SLICE_MS);
@@ -254,6 +264,10 @@ int audio_queue_pop(audio_queue_t *q,
 {
     audio_block_t *blk;
 
+    /* Producer closes queue promptly on stop_fn so consumer drains queued blocks FIFO. */
+    (void)stop_fn;
+    (void)stop_ctx;
+
     if (q == NULL || !q->initialized || out_blk == NULL) {
         return AUDIO_Q_ERR;
     }
@@ -262,10 +276,6 @@ int audio_queue_pop(audio_queue_t *q,
     pthread_mutex_lock(&q->mutex);
 
     while (q->count == 0u && !q->closed && !q->aborted) {
-        if (stop_fn != NULL && stop_fn(stop_ctx)) {
-            /* Wait briefly for producer to close so we don't orphan in-flight blocks;
-             * loop will exit immediately once producer calls audio_queue_close(). */
-        }
         struct timespec ts;
         add_ms_monotonic(&ts, AUDIO_Q_WAIT_SLICE_MS);
         (void)pthread_cond_timedwait(&q->not_empty, &q->mutex, &ts);
@@ -278,6 +288,57 @@ int audio_queue_pop(audio_queue_t *q,
     if (q->count == 0u && q->closed) {
         pthread_mutex_unlock(&q->mutex);
         return AUDIO_Q_CLOSED;
+    }
+
+    blk = q->ring[q->head];
+    q->ring[q->head] = NULL;
+    q->head = (q->head + 1u) % q->capacity;
+    q->count--;
+    q->stats.dequeued_blocks++;
+
+    pthread_cond_signal(&q->not_full);
+    pthread_mutex_unlock(&q->mutex);
+
+    *out_blk = blk;
+    return AUDIO_Q_OK;
+}
+
+int audio_queue_pop_timed(audio_queue_t *q,
+                          audio_block_t **out_blk,
+                          long timeout_ms)
+{
+    audio_block_t *blk;
+    struct timespec deadline;
+
+    if (q == NULL || !q->initialized || out_blk == NULL) {
+        return AUDIO_Q_ERR;
+    }
+    *out_blk = NULL;
+    if (timeout_ms < 0L) {
+        timeout_ms = 0L;
+    }
+    add_ms_monotonic(&deadline, timeout_ms);
+
+    pthread_mutex_lock(&q->mutex);
+
+    while (q->count == 0u && !q->closed && !q->aborted) {
+        int rc = pthread_cond_timedwait(&q->not_empty, &q->mutex, &deadline);
+        if (rc == ETIMEDOUT) {
+            break;
+        }
+    }
+
+    if (q->aborted) {
+        pthread_mutex_unlock(&q->mutex);
+        return AUDIO_Q_ABORTED;
+    }
+    if (q->count == 0u && q->closed) {
+        pthread_mutex_unlock(&q->mutex);
+        return AUDIO_Q_CLOSED;
+    }
+    if (q->count == 0u) {
+        pthread_mutex_unlock(&q->mutex);
+        return AUDIO_Q_TIMEOUT;
     }
 
     blk = q->ring[q->head];

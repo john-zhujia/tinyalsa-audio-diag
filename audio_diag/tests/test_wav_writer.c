@@ -55,6 +55,13 @@ static int test_pack_header_variants(void)
     EXPECT_EQ(get_le32(&hdr[28]), 64000u, "mono 32-bit byte_rate=64000");
     EXPECT_EQ(get_le16(&hdr[32]), 4u, "mono 32-bit block_align=4");
     EXPECT_EQ(get_le16(&hdr[34]), 32u, "bits=32");
+
+    /* Overflow-safe RIFF size clamp & NULL guard */
+    wav_pack_header(NULL, &fmt, 0u);
+    wav_pack_header(hdr, NULL, 0u);
+    wav_pack_header(hdr, &fmt, UINT32_MAX);
+    EXPECT_EQ(get_le32(&hdr[4]), UINT32_MAX, "clamped riff_size == UINT32_MAX");
+    EXPECT_EQ(get_le32(&hdr[40]), UINT32_MAX - 36u, "clamped data_size");
     return 0;
 }
 

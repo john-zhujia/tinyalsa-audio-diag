@@ -115,7 +115,10 @@ if(TINYALSA_BUILD_AUDIO_DIAG)
     if(HAS_LOCAL_ORT)
         set_target_properties("audio-diag" PROPERTIES
             BUILD_RPATH "${ORT_ROOT}/lib"
-            INSTALL_RPATH "$ORIGIN/../lib:${ORT_ROOT}/lib")
+            INSTALL_RPATH "$ORIGIN/../lib:$ORIGIN:${ORT_ROOT}/lib")
+    else()
+        set_target_properties("audio-diag" PROPERTIES
+            INSTALL_RPATH "$ORIGIN/../lib:$ORIGIN")
     endif()
 
     set(AUDIO_DIAG_ALL_TARGETS audio_diag_core audio-diag)
@@ -149,13 +152,16 @@ if(TINYALSA_BUILD_AUDIO_DIAG)
         add_executable("test_audio_stream_cpp" "audio_diag/tests/test_audio_stream_cpp.cpp")
         target_link_libraries("test_audio_stream_cpp" PRIVATE "audio_stream_core")
 
-        if(HAS_LOCAL_ORT)
-            foreach(CPP_BIN IN ITEMS audio-stream-svc audio-stream-recv test_audio_stream_cpp)
+        foreach(CPP_BIN IN ITEMS audio-stream-svc audio-stream-recv test_audio_stream_cpp)
+            if(HAS_LOCAL_ORT)
                 set_target_properties("${CPP_BIN}" PROPERTIES
                     BUILD_RPATH "${ORT_ROOT}/lib"
-                    INSTALL_RPATH "$ORIGIN/../lib:${ORT_ROOT}/lib")
-            endforeach()
-        endif()
+                    INSTALL_RPATH "$ORIGIN/../lib:$ORIGIN:${ORT_ROOT}/lib")
+            else()
+                set_target_properties("${CPP_BIN}" PROPERTIES
+                    INSTALL_RPATH "$ORIGIN/../lib:$ORIGIN")
+            endif()
+        endforeach()
 
         list(APPEND AUDIO_DIAG_ALL_TARGETS
             audio_stream_core audio-stream-svc audio-stream-recv test_audio_stream_cpp)
@@ -196,3 +202,11 @@ install(TARGETS "tinyalsa" ${TINYALSA_UTILS}
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
     PUBLIC_HEADER DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/tinyalsa)
+
+if(TINYALSA_BUILD_AUDIO_DIAG)
+    install(TARGETS "audio-diag" RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    if(TINYALSA_BUILD_CPP_STREAM_SVC)
+        install(TARGETS "audio-stream-svc" "audio-stream-recv"
+            RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    endif()
+endif()

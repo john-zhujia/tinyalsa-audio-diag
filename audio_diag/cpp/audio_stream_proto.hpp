@@ -97,6 +97,18 @@ inline bool encode_audio_packet(const AudioPacketHeader &hdr,
                                 std::vector<uint8_t> &out) {
     if (pcm_bytes > kStreamMaxPayload) return false;
     if (pcm_bytes > 0 && pcm == nullptr) return false;
+    if (hdr.flags & kStreamFlagEos) {
+        if (pcm_bytes != 0 || hdr.frames != 0) return false;
+    } else {
+        if (hdr.sample_rate < 8000u || hdr.sample_rate > 192000u) return false;
+        if (hdr.channels < 1u || hdr.channels > 8u) return false;
+        if (hdr.bits_per_sample != 16u && hdr.bits_per_sample != 32u) return false;
+        const uint64_t expected_bytes =
+            static_cast<uint64_t>(hdr.frames) *
+            static_cast<uint64_t>(hdr.channels) *
+            static_cast<uint64_t>(hdr.bits_per_sample / 8u);
+        if (expected_bytes != static_cast<uint64_t>(pcm_bytes)) return false;
+    }
 
     out.resize(kStreamOverhead + pcm_bytes);
     uint8_t *buf = out.data();
@@ -125,6 +137,7 @@ enum class PacketDecodeStatus {
     BadVersion,
     BadLength,
     BadCrc,
+    BadFormat,
 };
 
 inline PacketDecodeStatus decode_audio_packet(const uint8_t *buf,
@@ -136,7 +149,8 @@ inline PacketDecodeStatus decode_audio_packet(const uint8_t *buf,
     if (buf[2] != kStreamVersion) return PacketDecodeStatus::BadVersion;
 
     uint16_t plen = get_be16(buf + 26);
-    if (len != kStreamOverhead + static_cast<size_t>(plen)) {
+    if (static_cast<size_t>(plen) > kStreamMaxPayload ||
+        len != kStreamOverhead + static_cast<size_t>(plen)) {
         return PacketDecodeStatus::BadLength;
     }
     uint16_t expected_crc = crc16_ccitt_false(buf, kStreamHeaderBytes + plen);
@@ -145,15 +159,39 @@ inline PacketDecodeStatus decode_audio_packet(const uint8_t *buf,
         return PacketDecodeStatus::BadCrc;
     }
 
-    out_hdr.version = buf[2];
-    out_hdr.flags = buf[3];
-    out_hdr.seq = get_be32(buf + 4);
-    out_hdr.capture_ts_us = get_be64(buf + 8);
-    out_hdr.sample_rate = get_be32(buf + 16);
-    out_hdr.channels = get_be16(buf + 20);
-    out_hdr.bits_per_sample = get_be16(buf + 22);
-    out_hdr.frames = get_be16(buf + 24);
-    out_hdr.payload_bytes = plen;
+    AudioPacketHeader hdr {};
+    hdr.version = buf[2];
+    hdr.flags = buf[3];
+    hdr.seq = get_be32(buf + 4);
+    hdr.capture_ts_us = get_be64(buf + 8);
+    hdr.sample_rate = get_be32(buf + 16);
+    hdr.channels = get_be16(buf + 20);
+    hdr.bits_per_sample = get_be16(buf + 22);
+    hdr.frames = get_be16(buf + 24);
+    hdr.payload_bytes = plen;
+
+    // Validate PCM geometry so a crafted valid-CRC packet with inflated frames/channels
+    // can NEVER trigger a heap buffer over-read in downstream consumers/WAV writers!
+    if (hdr.sample_rate < 8000u || hdr.sample_rate > 192000u ||
+        hdr.channels < 1u || hdr.channels > 8u ||
+        (hdr.bits_per_sample != 16u && hdr.bits_per_sample != 32u)) {
+        return PacketDecodeStatus::BadFormat;
+    }
+    if (hdr.flags & kStreamFlagEos) {
+        if (hdr.frames != 0u || plen != 0u) {
+            return PacketDecodeStatus::BadLength;
+        }
+    } else {
+        const uint64_t expected_bytes =
+            static_cast<uint64_t>(hdr.frames) *
+            static_cast<uint64_t>(hdr.channels) *
+            static_cast<uint64_t>(hdr.bits_per_sample / 8u);
+        if (expected_bytes != static_cast<uint64_t>(plen)) {
+            return PacketDecodeStatus::BadLength;
+        }
+    }
+
+    out_hdr = hdr;
     if (out_pcm) {
         *out_pcm = (plen > 0) ? (buf + kStreamHeaderBytes) : nullptr;
     }

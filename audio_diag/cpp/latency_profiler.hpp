@@ -51,8 +51,9 @@ struct LatencySummary {
  */
 class LatencySeries {
 public:
-    explicit LatencySeries(size_t max_samples = 8192) : cap_(max_samples) {
-        samples_.reserve(std::min<size_t>(max_samples, 1024));
+    explicit LatencySeries(size_t max_samples = 8192)
+        : cap_(max_samples > 0 ? max_samples : 1) {
+        samples_.reserve(std::min<size_t>(cap_, 1024));
     }
 
     void record(int64_t val_us) {
@@ -73,12 +74,14 @@ public:
 
     LatencySummary summarize() const {
         std::vector<int64_t> copy;
+        // Pre-reserve outside mu_ so zero heap allocation occurs under the real-time capture lock
+        copy.reserve(cap_);
         uint64_t cnt = 0;
         double sum = 0.0;
         double mx = 0.0;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            copy = samples_;
+            copy.assign(samples_.begin(), samples_.end());
             cnt = total_count_;
             sum = sum_us_;
             mx = max_us_;
@@ -118,8 +121,9 @@ private:
 struct PipelineProfiler {
     LatencySeries capture_jitter_us; // |actual_period_dt - nominal_period_us|
     LatencySeries queue_wait_us;     // pop_ts - capture_ts
-    LatencySeries sink_exec_us;      // consumer sink processing time
-    LatencySeries e2e_us;            // sink_done_ts - capture_ts
+    LatencySeries sink_exec_us;      // consumer I/O sink (WAV/UDP) processing time
+    LatencySeries io_e2e_us;         // sink_done_ts - capture_ts (excluding optional KWS)
+    LatencySeries e2e_us;            // full consumer done_ts - capture_ts (including optional KWS)
 };
 
 } // namespace audio_svc

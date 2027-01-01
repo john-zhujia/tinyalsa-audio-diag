@@ -9,6 +9,7 @@
 #endif
 
 #include <atomic>
+#include <cerrno>
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
@@ -23,15 +24,46 @@
 
 namespace {
 
-volatile sig_atomic_t g_sig_stop = 0;
+static_assert(std::atomic<int>::is_always_lock_free, "atomic<int> must be lock-free for signal handler");
+std::atomic<int> g_stop_sig {0};
 
-void handle_signal(int) {
-    g_sig_stop = 1;
+void handle_signal(int signo) {
+    g_stop_sig.store(signo, std::memory_order_relaxed);
 }
 
+struct StopCtx {
+    std::atomic<bool> *stop_flag = nullptr;
+    int64_t deadline_ms = 0; // 0 = no duration limit
+};
+
 int stop_check_cb(void *ctx) {
-    auto *stop_flag = static_cast<std::atomic<bool> *>(ctx);
-    return (g_sig_stop != 0 || stop_flag->load(std::memory_order_relaxed)) ? 1 : 0;
+    auto *sc = static_cast<StopCtx *>(ctx);
+    if (g_stop_sig.load(std::memory_order_relaxed) != 0) return 1;
+    if (sc && sc->stop_flag && sc->stop_flag->load(std::memory_order_relaxed)) return 1;
+    if (sc && sc->deadline_ms > 0 && audio_svc::monotonic_now_ms() >= sc->deadline_ms) return 1;
+    return 0;
+}
+
+bool parse_i64_range(const char *s, int64_t lo, int64_t hi, int64_t *out) {
+    if (!s || *s == '\0') return false;
+    errno = 0;
+    char *end = nullptr;
+    long long v = std::strtoll(s, &end, 10);
+    if (errno == ERANGE || end == s || *end != '\0') return false;
+    if (v < lo || v > hi) return false;
+    *out = static_cast<int64_t>(v);
+    return true;
+}
+
+bool parse_f32_range(const char *s, float lo, float hi, float *out) {
+    if (!s || *s == '\0') return false;
+    errno = 0;
+    char *end = nullptr;
+    float v = std::strtof(s, &end);
+    if (errno == ERANGE || end == s || *end != '\0') return false;
+    if (v < lo || v > hi) return false;
+    *out = v;
+    return true;
 }
 
 void print_usage(const char *prog) {
@@ -57,8 +89,8 @@ bool parse_ip_port(const std::string &spec, std::string &ip, uint16_t &port) {
     auto pos = spec.rfind(':');
     if (pos == std::string::npos || pos == 0 || pos + 1 >= spec.size()) return false;
     ip = spec.substr(0, pos);
-    int p = std::atoi(spec.substr(pos + 1).c_str());
-    if (p <= 0 || p > 65535) return false;
+    int64_t p = 0;
+    if (!parse_i64_range(spec.substr(pos + 1).c_str(), 1, 65535, &p)) return false;
     port = static_cast<uint16_t>(p);
     return true;
 }
@@ -111,31 +143,64 @@ int main(int argc, char **argv) {
             }
             return argv[++i];
         };
+        auto need_i64 = [&](const char *flag, int64_t lo, int64_t hi) -> int64_t {
+            const char *raw = need(flag);
+            int64_t v = 0;
+            if (!parse_i64_range(raw, lo, hi, &v)) {
+                std::cerr << "Invalid value for " << flag << ": '" << raw
+                          << "' (expected " << lo << ".." << hi << ")\n";
+                std::exit(1);
+            }
+            return v;
+        };
         if (a == "-h" || a == "--help") { print_usage(argv[0]); return 0; }
-        else if (a == "--backend") backend = need("--backend");
-        else if (a == "--card") card = static_cast<unsigned int>(std::atoi(need("--card")));
-        else if (a == "--device") device = static_cast<unsigned int>(std::atoi(need("--device")));
+        else if (a == "--backend") {
+            backend = need("--backend");
+            if (backend != "alsa" && backend != "file") {
+                std::cerr << "Invalid --backend: '" << backend << "' (expected alsa|file)\n";
+                return 1;
+            }
+        }
+        else if (a == "--card") card = static_cast<unsigned int>(need_i64("--card", 0, 1024));
+        else if (a == "--device") device = static_cast<unsigned int>(need_i64("--device", 0, 1024));
         else if (a == "--in-file") in_file = need("--in-file");
         else if (a == "--pace-realtime") pace_realtime = true;
-        else if (a == "--rate") fmt.sample_rate = static_cast<uint32_t>(std::atoi(need("--rate")));
-        else if (a == "--channels") fmt.channels = static_cast<uint16_t>(std::atoi(need("--channels")));
-        else if (a == "--bits") fmt.bits_per_sample = static_cast<uint16_t>(std::atoi(need("--bits")));
-        else if (a == "--period-frames") fmt.period_frames = static_cast<uint32_t>(std::atoi(need("--period-frames")));
-        else if (a == "--period-count") fmt.period_count = static_cast<uint32_t>(std::atoi(need("--period-count")));
-        else if (a == "--duration-ms") duration_ms = std::atoll(need("--duration-ms"));
-        else if (a == "--queue-cap") queue_cap = static_cast<uint32_t>(std::atoi(need("--queue-cap")));
+        else if (a == "--rate") fmt.sample_rate = static_cast<uint32_t>(need_i64("--rate", 8000, 192000));
+        else if (a == "--channels") fmt.channels = static_cast<uint16_t>(need_i64("--channels", 1, 8));
+        else if (a == "--bits") {
+            fmt.bits_per_sample = static_cast<uint16_t>(need_i64("--bits", 16, 32));
+            if (fmt.bits_per_sample != 16u && fmt.bits_per_sample != 32u) {
+                std::cerr << "Invalid --bits: " << fmt.bits_per_sample << " (expected 16|32)\n";
+                return 1;
+            }
+        }
+        else if (a == "--period-frames") fmt.period_frames = static_cast<uint32_t>(need_i64("--period-frames", 16, 65535));
+        else if (a == "--period-count") fmt.period_count = static_cast<uint32_t>(need_i64("--period-count", 2, 32));
+        else if (a == "--duration-ms") duration_ms = need_i64("--duration-ms", 0, 86400000);
+        else if (a == "--queue-cap") queue_cap = static_cast<uint32_t>(need_i64("--queue-cap", 1, 4096));
         else if (a == "--full-policy") {
             policy_str = need("--full-policy");
             if (policy_str == "drop-oldest") policy = QUEUE_FULL_DROP_OLDEST;
             else if (policy_str == "block") policy = QUEUE_FULL_BLOCK;
-            else policy = QUEUE_FULL_DROP_NEWEST;
+            else if (policy_str == "drop-newest") policy = QUEUE_FULL_DROP_NEWEST;
+            else {
+                std::cerr << "Invalid --full-policy: '" << policy_str
+                          << "' (expected drop-newest|drop-oldest|block)\n";
+                return 1;
+            }
         }
         else if (a == "--out-wav") out_wav = need("--out-wav");
         else if (a == "--udp-dest") udp_dest = need("--udp-dest");
         else if (a == "--ipc-sock") ipc_sock = need("--ipc-sock");
         else if (a == "--kws-model") kws_model = need("--kws-model");
-        else if (a == "--kws-stride-ms") kws_stride_ms = static_cast<uint32_t>(std::atoi(need("--kws-stride-ms")));
-        else if (a == "--kws-threshold") kws_threshold = std::strtof(need("--kws-threshold"), nullptr);
+        else if (a == "--kws-stride-ms") kws_stride_ms = static_cast<uint32_t>(need_i64("--kws-stride-ms", 20, 1000));
+        else if (a == "--kws-threshold") {
+            const char *raw = need("--kws-threshold");
+            if (!parse_f32_range(raw, 0.0f, 1.0f, &kws_threshold)) {
+                std::cerr << "Invalid --kws-threshold: '" << raw << "' (expected 0.0..1.0)\n";
+                return 1;
+            }
+        }
         else if (a == "--report") report_path = need("--report");
         else { std::cerr << "Unknown option: " << a << "\n"; return 1; }
     }
@@ -144,10 +209,16 @@ int main(int argc, char **argv) {
         std::cerr << "Invalid audio format parameters\n";
         return 1;
     }
+    if (!udp_dest.empty() && audio_block_bytes(&fmt) > audio_svc::kStreamMaxPayload) {
+        std::cerr << "Audio block size (" << audio_block_bytes(&fmt)
+                  << " B) exceeds UDP protocol max payload (" << audio_svc::kStreamMaxPayload << " B)\n";
+        return 1;
+    }
 
     struct sigaction sa {};
     sa.sa_handler = handle_signal;
     sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART; // Prevent clean SIGINT/SIGTERM from turning fwrite/fread into fake I/O error
     (void)::sigaction(SIGINT, &sa, nullptr);
     (void)::sigaction(SIGTERM, &sa, nullptr);
     (void)::signal(SIGPIPE, SIG_IGN);
@@ -238,7 +309,23 @@ int main(int argc, char **argv) {
     std::atomic<uint64_t> consumed_frames {0};
     std::atomic<uint64_t> device_xruns_atomic {0};
     std::atomic<uint64_t> device_errs_atomic {0};
+    std::mutex exit_reason_mu;
     std::string exit_reason = "completed";
+    bool exit_reason_fatal = false;
+    auto set_exit_reason = [&](const char *r, bool is_fatal = false) {
+        std::lock_guard<std::mutex> lk(exit_reason_mu);
+        if (exit_reason_fatal && !is_fatal) return; // Never let normal stop overwrite fatal error
+        exit_reason = r;
+        if (is_fatal) exit_reason_fatal = true;
+    };
+    auto get_exit_reason = [&]() -> std::string {
+        std::lock_guard<std::mutex> lk(exit_reason_mu);
+        return exit_reason;
+    };
+    auto is_exit_fatal = [&]() -> bool {
+        std::lock_guard<std::mutex> lk(exit_reason_mu);
+        return exit_reason_fatal;
+    };
 
     auto build_json = [&]() -> std::string {
         audio_queue_stats_t qs {};
@@ -247,10 +334,12 @@ int main(int argc, char **argv) {
         uint64_t udp_pkts = udp_sink ? udp_sink->packets_sent() : 0;
         uint64_t udp_drops = udp_sink ? udp_sink->net_dropped_packets() : 0;
 
+        bool kws_active = false;
         uint64_t kws_infs = 0, kws_hits = 0;
         double kws_avg_ms = 0.0, kws_p95_ms = 0.0, kws_max_ms = 0.0;
 #ifdef AUDIO_DIAG_ENABLE_KWS
         if (kws) {
+            kws_active = true;
             audio_kws_stats_t ks {};
             audio_kws_get_stats(kws, &ks);
             kws_infs = ks.inferences;
@@ -261,12 +350,13 @@ int main(int argc, char **argv) {
         }
 #endif
 
+        const bool ok_status = !is_exit_fatal() && (file_errs == 0);
         std::ostringstream o;
         o << std::fixed << std::setprecision(3)
           << "{"
-          << "\"ok\":true,"
+          << "\"ok\":" << (ok_status ? "true" : "false") << ","
           << "\"backend\":\"" << backend << "\","
-          << "\"exit_reason\":\"" << exit_reason << "\","
+          << "\"exit_reason\":\"" << get_exit_reason() << "\","
           << "\"rss_kb\":" << audio_svc::read_vm_rss_kb() << ","
           << "\"rate\":" << fmt.sample_rate << ","
           << "\"channels\":" << fmt.channels << ","
@@ -289,7 +379,7 @@ int main(int argc, char **argv) {
           << "\"queue_peak_depth\":" << qs.peak_depth << ","
           << "\"udp_packets_sent\":" << udp_pkts << ","
           << "\"kws\":{"
-          << "\"enabled\":" << (kws_model.empty() ? "false" : "true") << ","
+          << "\"enabled\":" << (kws_active ? "true" : "false") << ","
           << "\"inferences\":" << kws_infs << ","
           << "\"keyword_hits\":" << kws_hits << ","
           << "\"avg_infer_ms\":" << kws_avg_ms << ","
@@ -300,6 +390,7 @@ int main(int argc, char **argv) {
           << "\"capture_jitter\":" << format_summary_json(profiler.capture_jitter_us.summarize()) << ","
           << "\"queue_wait\":" << format_summary_json(profiler.queue_wait_us.summarize()) << ","
           << "\"sink_exec\":" << format_summary_json(profiler.sink_exec_us.summarize()) << ","
+          << "\"io_e2e\":" << format_summary_json(profiler.io_e2e_us.summarize()) << ","
           << "\"e2e\":" << format_summary_json(profiler.e2e_us.summarize())
           << "}"
           << "}";
@@ -331,18 +422,23 @@ int main(int argc, char **argv) {
     const int64_t expected_period_us =
         (static_cast<int64_t>(fmt.period_frames) * 1000000LL) / static_cast<int64_t>(fmt.sample_rate);
     const int64_t start_ms = audio_svc::monotonic_now_ms();
+    StopCtx stop_ctx {&stop_flag, (duration_ms > 0) ? (start_ms + duration_ms) : 0};
 
     // 6. Producer thread: captures from ALSA/file into preallocated zero-copy pool & tracks jitter
     std::thread producer([&]() {
         uint64_t seq = 0;
         int64_t prev_cap_us = -1;
         for (;;) {
-            if (stop_check_cb(&stop_flag)) {
-                if (g_sig_stop) exit_reason = "sigint";
+            int sig = g_stop_sig.load(std::memory_order_relaxed);
+            if (sig != 0) {
+                set_exit_reason(sig == SIGTERM ? "sigterm" : "sigint");
                 break;
             }
-            if (duration_ms > 0 && (audio_svc::monotonic_now_ms() - start_ms) >= duration_ms) {
-                exit_reason = "duration_reached";
+            if (stop_flag.load(std::memory_order_relaxed)) {
+                break;
+            }
+            if (stop_ctx.deadline_ms > 0 && audio_svc::monotonic_now_ms() >= stop_ctx.deadline_ms) {
+                set_exit_reason("duration_reached");
                 break;
             }
 
@@ -350,7 +446,7 @@ int main(int argc, char **argv) {
             if (!blk) break;
 
             uint32_t got_frames = 0;
-            int rc = audio_source_read(&src, blk->data, fmt.period_frames, &got_frames, stop_check_cb, &stop_flag);
+            int rc = audio_source_read(&src, blk->data, fmt.period_frames, &got_frames, stop_check_cb, &stop_ctx);
             device_xruns_atomic.store(src.device_xruns, std::memory_order_relaxed);
             device_errs_atomic.store(src.device_read_errors, std::memory_order_relaxed);
 
@@ -360,17 +456,22 @@ int main(int argc, char **argv) {
             }
             if (rc == AUDIO_READ_EOF) {
                 audio_queue_release(&queue, blk);
-                exit_reason = "eof";
+                set_exit_reason("eof");
                 break;
             }
             if (rc == AUDIO_READ_STOP) {
                 audio_queue_release(&queue, blk);
-                if (g_sig_stop) exit_reason = "sigint";
+                int s = g_stop_sig.load(std::memory_order_relaxed);
+                if (s != 0) {
+                    set_exit_reason(s == SIGTERM ? "sigterm" : "sigint");
+                } else if (stop_ctx.deadline_ms > 0 && audio_svc::monotonic_now_ms() >= stop_ctx.deadline_ms) {
+                    set_exit_reason("duration_reached");
+                }
                 break;
             }
             if (rc != AUDIO_READ_OK || got_frames == 0) {
                 audio_queue_release(&queue, blk);
-                exit_reason = "device_error";
+                set_exit_reason("device_error", /*is_fatal=*/true);
                 break;
             }
 
@@ -391,15 +492,38 @@ int main(int argc, char **argv) {
             input_blocks.fetch_add(1, std::memory_order_relaxed);
             input_frames.fetch_add(got_frames, std::memory_order_relaxed);
 
-            int prc = audio_queue_push(&queue, blk, stop_check_cb, &stop_flag);
-            if (prc == AUDIO_Q_ABORTED || prc == AUDIO_Q_CLOSED || prc == AUDIO_Q_STOPPED) {
+            int prc = audio_queue_push(&queue, blk, stop_check_cb, &stop_ctx);
+            if (prc == AUDIO_Q_STOPPED) {
+                int s = g_stop_sig.load(std::memory_order_relaxed);
+                if (s != 0) {
+                    set_exit_reason(s == SIGTERM ? "sigterm" : "sigint");
+                } else if (stop_ctx.deadline_ms > 0 && audio_svc::monotonic_now_ms() >= stop_ctx.deadline_ms) {
+                    set_exit_reason("duration_reached");
+                }
+                break;
+            }
+            if (prc == AUDIO_Q_ABORTED || prc == AUDIO_Q_CLOSED) {
                 break;
             }
         }
         audio_queue_close(&queue);
     });
 
-    // 7. Consumer loop (on main thread): pops zero-copy block -> runs Strategy sinks + KWS + IPC bus
+    // Exception-safe RAII thread guard: guarantees producer is ALWAYS joined before queue teardown
+    struct ScopedProducerJoiner {
+        std::thread &t;
+        std::atomic<bool> &flag;
+        audio_queue_t *q;
+        ~ScopedProducerJoiner() {
+            if (t.joinable()) {
+                flag.store(true, std::memory_order_relaxed);
+                audio_queue_abort(q);
+                t.join();
+            }
+        }
+    } producer_guard {producer, stop_flag, &queue};
+
+    // 7. Consumer loop (on main thread): bounded-timeout pop keeps IPC bus responsive even on empty queue
 #ifdef AUDIO_DIAG_ENABLE_KWS
     uint64_t prev_kws_hits = 0;
 #endif
@@ -407,7 +531,10 @@ int main(int argc, char **argv) {
     for (;;) {
         ipc_bus.poll_once();
         audio_block_t *blk = nullptr;
-        int rc = audio_queue_pop(&queue, &blk, stop_check_cb, &stop_flag);
+        int rc = audio_queue_pop_timed(&queue, &blk, 25L);
+        if (rc == AUDIO_Q_TIMEOUT) {
+            continue;
+        }
         if (rc != AUDIO_Q_OK || !blk) {
             break;
         }
@@ -422,6 +549,9 @@ int main(int argc, char **argv) {
                 fatal_sink_err = true;
             }
         }
+        int64_t io_done_us = audio_svc::monotonic_now_us();
+        profiler.sink_exec_us.record(io_done_us - pop_us);
+        profiler.io_e2e_us.record(io_done_us - cap_us);
 
 #ifdef AUDIO_DIAG_ENABLE_KWS
         if (kws && !fatal_sink_err) {
@@ -445,7 +575,6 @@ int main(int argc, char **argv) {
 #endif
 
         int64_t done_us = audio_svc::monotonic_now_us();
-        profiler.sink_exec_us.record(done_us - pop_us);
         profiler.e2e_us.record(done_us - cap_us);
 
         consumed_blocks.fetch_add(1, std::memory_order_relaxed);
@@ -455,7 +584,7 @@ int main(int argc, char **argv) {
         audio_queue_release(&queue, blk);
 
         if (fatal_sink_err) {
-            exit_reason = "write_error";
+            set_exit_reason("write_error", /*is_fatal=*/true);
             stop_flag.store(true, std::memory_order_relaxed);
             audio_queue_abort(&queue);
             break;
@@ -463,7 +592,9 @@ int main(int argc, char **argv) {
     }
 
     // Strict join order: join producer BEFORE destroying queue or closing sinks!
-    producer.join();
+    if (producer.joinable()) {
+        producer.join();
+    }
 
     if (udp_sink) {
         udp_sink->send_eos(last_seq, fmt);
@@ -471,6 +602,9 @@ int main(int argc, char **argv) {
     }
     if (wav_sink) {
         wav_sink->finish();
+        if (wav_sink->write_errors() > 0) {
+            set_exit_reason("write_error", /*is_fatal=*/true);
+        }
     }
 
     std::string final_json = build_json();
@@ -489,5 +623,5 @@ int main(int argc, char **argv) {
 #endif
     audio_queue_destroy(&queue);
     audio_source_close(&src);
-    return (exit_reason == "write_error" || exit_reason == "device_error") ? 3 : 0;
+    return is_exit_fatal() ? 3 : 0;
 }

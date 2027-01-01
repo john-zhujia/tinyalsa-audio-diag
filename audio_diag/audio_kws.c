@@ -56,6 +56,7 @@ struct audio_kws {
     float             last_prob;
     int64_t           lat_samples_us[KWS_LATENCY_CAP];
     uint32_t          lat_count;
+    uint32_t          lat_write_idx;
 };
 
 static int64_t monotonic_now_us(void)
@@ -106,6 +107,10 @@ audio_kws_t *audio_kws_create(const char *model_path,
 
     if (model_path == NULL || model_path[0] == '\0' || input_fmt == NULL) {
         set_err(err_buf, err_cap, "invalid arguments to audio_kws_create");
+        return NULL;
+    }
+    if (audio_format_validate(input_fmt) != 0) {
+        set_err(err_buf, err_cap, "invalid input_fmt passed to audio_kws_create");
         return NULL;
     }
     if (stride_ms < 20u || stride_ms > 1000u) {
@@ -316,6 +321,33 @@ int audio_kws_infer_window(audio_kws_t *kws,
         }
     }
 
+    {
+        OrtTensorTypeAndShapeInfo *out_info = NULL;
+        ONNXTensorElementDataType out_type = ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
+        size_t out_elem_count = 0u;
+        st = kws->ort->GetTensorTypeAndShape(output_tensor, &out_info);
+        if (st != NULL || out_info == NULL) {
+            if (st != NULL) kws->ort->ReleaseStatus(st);
+            kws->ort->ReleaseValue(output_tensor);
+            kws->ort->ReleaseValue(input_tensor);
+            kws->errors++;
+            return -1;
+        }
+        st = kws->ort->GetTensorElementType(out_info, &out_type);
+        if (st == NULL) {
+            st = kws->ort->GetTensorShapeElementCount(out_info, &out_elem_count);
+        }
+        kws->ort->ReleaseTensorTypeAndShapeInfo(out_info);
+        if (st != NULL || out_type != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
+            out_elem_count < (size_t)KWS_NUM_CLASSES) {
+            if (st != NULL) kws->ort->ReleaseStatus(st);
+            kws->ort->ReleaseValue(output_tensor);
+            kws->ort->ReleaseValue(input_tensor);
+            kws->errors++;
+            return -1;
+        }
+    }
+
     st = kws->ort->GetTensorMutableData(output_tensor, (void **)&out_data);
     if (st != NULL || out_data == NULL) {
         if (st != NULL) kws->ort->ReleaseStatus(st);
@@ -340,8 +372,10 @@ int audio_kws_infer_window(audio_kws_t *kws,
         if ((uint64_t)elapsed_us > kws->max_infer_us) {
             kws->max_infer_us = (uint64_t)elapsed_us;
         }
+        kws->lat_samples_us[kws->lat_write_idx] = elapsed_us;
+        kws->lat_write_idx = (kws->lat_write_idx + 1u) % KWS_LATENCY_CAP;
         if (kws->lat_count < KWS_LATENCY_CAP) {
-            kws->lat_samples_us[kws->lat_count++] = elapsed_us;
+            kws->lat_count++;
         }
         kws->last_pred_idx = pred;
         kws->last_prob = prob;
@@ -395,18 +429,30 @@ static void push_16k_sample(audio_kws_t *kws, float s, int64_t timestamp_ms, int
 
 static float extract_mono_sample(const void *pcm_data, uint32_t frame_idx, const audio_format_t *fmt)
 {
+    const uint8_t *bytes = (const uint8_t *)pcm_data;
     uint32_t ch;
     double acc = 0.0;
 
     if (fmt->bits_per_sample == 16u) {
-        const int16_t *p = (const int16_t *)pcm_data + (size_t)frame_idx * (size_t)fmt->channels;
+        const uint8_t *p = bytes + (size_t)frame_idx * (size_t)fmt->channels * 2u;
         for (ch = 0u; ch < fmt->channels; ch++) {
-            acc += (double)p[ch] / 32768.0;
+            uint16_t raw = (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8u));
+            int16_t sample;
+            memcpy(&sample, &raw, sizeof(sample));
+            acc += (double)sample / 32768.0;
+            p += 2u;
         }
     } else {
-        const int32_t *p = (const int32_t *)pcm_data + (size_t)frame_idx * (size_t)fmt->channels;
+        const uint8_t *p = bytes + (size_t)frame_idx * (size_t)fmt->channels * 4u;
         for (ch = 0u; ch < fmt->channels; ch++) {
-            acc += (double)p[ch] / 2147483648.0;
+            uint32_t raw = ((uint32_t)p[0]) |
+                           ((uint32_t)p[1] << 8u) |
+                           ((uint32_t)p[2] << 16u) |
+                           ((uint32_t)p[3] << 24u);
+            int32_t sample;
+            memcpy(&sample, &raw, sizeof(sample));
+            acc += (double)sample / 2147483648.0;
+            p += 4u;
         }
     }
     return (float)(acc / (double)fmt->channels);
@@ -489,11 +535,14 @@ void audio_kws_get_stats(const audio_kws_t *kws, audio_kws_stats_t *out_stats)
         out_stats->avg_infer_ms = ((double)kws->total_infer_us / (double)kws->inferences) / 1000.0;
     }
     if (kws->lat_count > 0u) {
-        int64_t sorted[KWS_LATENCY_CAP];
-        uint32_t idx95;
-        memcpy(sorted, kws->lat_samples_us, (size_t)kws->lat_count * sizeof(int64_t));
-        qsort(sorted, kws->lat_count, sizeof(int64_t), cmp_i64);
-        idx95 = (uint32_t)(((uint64_t)(kws->lat_count - 1u) * 95u) / 100u);
-        out_stats->p95_infer_ms = (double)sorted[idx95] / 1000.0;
+        int64_t *sorted = (int64_t *)malloc((size_t)kws->lat_count * sizeof(int64_t));
+        if (sorted != NULL) {
+            uint32_t idx95;
+            memcpy(sorted, kws->lat_samples_us, (size_t)kws->lat_count * sizeof(int64_t));
+            qsort(sorted, kws->lat_count, sizeof(int64_t), cmp_i64);
+            idx95 = (uint32_t)(((uint64_t)(kws->lat_count - 1u) * 95u) / 100u);
+            out_stats->p95_infer_ms = (double)sorted[idx95] / 1000.0;
+            free(sorted);
+        }
     }
 }
