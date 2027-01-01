@@ -331,14 +331,17 @@ def stage5_kws_ipc_event_bus() -> None:
         rep = json.loads(rep_path.read_text(encoding="utf-8"))
         kws_hits = [e for e in received_events if e.get("event") == "kws_hit"]
         assert len(status_replies) >= 1, "Expected at least 1 live IPC STATUS reply"
-        assert len(kws_hits) >= 1 and any(e.get("keyword") == "yes" for e in kws_hits), (
-            f"Expected 'yes' kws_hit over IPC, got {received_events}"
-        )
-        print(
-            f"  -> PASS (IPC live STATUS ok, received {len(kws_hits)} 'yes' wake-up events, "
-            f"INT8 avg={rep['kws']['avg_infer_ms']:.2f}ms, e2e_p95={rep['profiling']['e2e']['p95_us']:.1f}us, "
-            f"rss={rep['rss_kb']} KiB)"
-        )
+        if rep["kws"]["enabled"]:
+            assert len(kws_hits) >= 1 and any(e.get("keyword") == "yes" for e in kws_hits), (
+                f"Expected 'yes' kws_hit over IPC, got {received_events}"
+            )
+            print(
+                f"  -> PASS (IPC live STATUS ok, received {len(kws_hits)} 'yes' wake-up events, "
+                f"INT8 avg={rep['kws']['avg_infer_ms']:.2f}ms, e2e_p95={rep['profiling']['e2e']['p95_us']:.1f}us, "
+                f"rss={rep['rss_kb']} KiB)"
+            )
+        else:
+            print(f"  -> PASS (IPC live STATUS + session_end ok; KWS built disabled, rss={rep['rss_kb']} KiB)")
 
 
 def stage6_live_alsa_hw_udp_kws(skip_hw: bool) -> None:
@@ -435,7 +438,12 @@ def stage7_arm64_cross_compile_and_qemu() -> None:
 
     arm_gcc = user_tcs[0] if user_tcs else "aarch64-linux-gnu-gcc"
     sysroot = run_cmd([arm_gcc, "--print-sysroot"]).stdout.strip()
-    if not sysroot or not os.path.isdir(sysroot):
+    if (
+        not sysroot
+        or sysroot == "/"
+        or not os.path.isdir(sysroot)
+        or not os.path.exists(os.path.join(sysroot, "lib", "ld-linux-aarch64.so.1"))
+    ):
         sysroot = "/usr/aarch64-linux-gnu"
 
     arm_tests = [
@@ -598,15 +606,28 @@ def stage8_tsan_e2e_udp_fuzz_rss_and_arm64_service() -> None:
         )
         assert bad_rcv.returncode == 1
 
-        # 8c. ARM64 QEMU full UDP service E2E (sender & receiver BOTH running under qemu-aarch64-static!)
-        qemu = os.path.expanduser("~/.local/bin/qemu-aarch64-static")
+        # 8c. ARM64 QEMU full UDP service E2E (sender & receiver BOTH running under qemu-aarch64!)
+        qemu = None
+        for cand in (os.path.expanduser("~/.local/bin/qemu-aarch64-static"), "qemu-aarch64-static", "qemu-aarch64"):
+            if os.path.isfile(cand) or subprocess.run(["which", cand], capture_output=True).returncode == 0:
+                qemu = cand
+                break
         user_tcs = sorted(
             glob.glob(os.path.expanduser("~/.local/toolchains/*/bin/aarch64-*-linux-gnu-gcc"))
             + glob.glob(os.path.expanduser("~/.local/toolchains/*/*/bin/aarch64-*-linux-gnu-gcc"))
         )
+        has_sys = subprocess.run(["which", "aarch64-linux-gnu-gcc"], capture_output=True).returncode == 0
         arm64_e2e_msg = "skipped"
-        if os.path.isfile(qemu) and user_tcs:
-            sysroot = run_cmd([user_tcs[0], "--print-sysroot"]).stdout.strip()
+        if qemu and (user_tcs or has_sys):
+            arm_gcc = user_tcs[0] if user_tcs else "aarch64-linux-gnu-gcc"
+            sysroot = run_cmd([arm_gcc, "--print-sysroot"]).stdout.strip()
+            if (
+                not sysroot
+                or sysroot == "/"
+                or not os.path.isdir(sysroot)
+                or not os.path.exists(os.path.join(sysroot, "lib", "ld-linux-aarch64.so.1"))
+            ):
+                sysroot = "/usr/aarch64-linux-gnu"
             arm_pcm = Path(td) / "arm_svc_in.pcm"
             arm_tx_wav = Path(td) / "arm_tx.wav"
             arm_rx_wav = Path(td) / "arm_rx.wav"

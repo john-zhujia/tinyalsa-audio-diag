@@ -14,8 +14,16 @@ jobs:
       - name: Install build & ARM64 cross-compile tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake gcc g++ python3 \
+          sudo apt-get install -y cmake gcc g++ python3 curl \
             gcc-aarch64-linux-gnu g++-aarch64-linux-gnu qemu-user
+
+      - name: Fetch ONNX Runtime C SDK (v1.32.0) for INT8 KWS tests
+        run: |
+          mkdir -p third_party
+          curl -fL https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-linux-x64-1.32.0.tgz -o /tmp/ort.tgz
+          tar -xzf /tmp/ort.tgz -C third_party
+          mv third_party/onnxruntime-linux-x64-1.32.0 third_party/onnxruntime
+          rm -f /tmp/ort.tgz
 
       - name: Standard + ASan/UBSan + TSan build & C++17 unit tests
         run: |
