@@ -1,9 +1,47 @@
 # Linux 实时音频采集、流媒体转发与端侧 INT8 唤醒服务（v1–v3 · 基于 TinyALSA）
 
+[![CI (TinyALSA C99 + C++17 + ASan/TSan + ARM64 QEMU)](https://github.com/john-zhujia/tinyalsa-audio-diag/actions/workflows/ci.yml/badge.svg?branch=feat%2Faudio-diag)](https://github.com/john-zhujia/tinyalsa-audio-diag/actions/workflows/ci.yml)
+![Language](https://img.shields.io/badge/Language-ISO_C99_%2B_C%2B%2B17-00599C)
+![Edge AI](https://img.shields.io/badge/Edge_AI-ONNX_Runtime_INT8_(1.28ms)-ff6f00)
+![Sanitizers](https://img.shields.io/badge/Sanitizers-ASan_%2B_UBSan_%2B_TSan_Clean-brightgreen)
+![Platform](https://img.shields.io/badge/Platform-Linux_x86__64_%7C_ARM64_(QEMU)-2ea44f)
+
 > **本仓库基于上游 [`tinyalsa/tinyalsa`](https://github.com/tinyalsa/tinyalsa)（固定基线 `0310596`，BSD-3-Clause）增量开发**，上游 `src/`、`include/`、`utils/`、`examples/` **零修改**、原生兼容；全部自研纯 C99 与现代 C++17 代码独立收口于 `audio_diag/`、`kws_train/`、`models/`、`cmake/` 与 `deploy/`。
 >
 > - **完整架构、实测数据与使用文档**：👉 [README-audio-diag.md](README-audio-diag.md)
 > - **核心原理、避坑点与 5 分钟面试精讲**：👉 [docs/interview-5min-guide.md](docs/interview-5min-guide.md)
+
+### 系统架构与实时数据流总览（v1 零拷贝采集 → v2 INT8 唤醒 → v3 UDP 流/IPC/Profiling）
+
+```mermaid
+flowchart LR
+  subgraph SRC["音频输入层 (audio_source.c)"]
+    ALSA["真实 ALSA 声卡 hw:1,0<br/>PCM_NORESTART + pcm_wait<br/>显式捕获 -EPIPE XRUN"]
+    FILE["实时节拍文件后端<br/>clock_nanosleep 单调节拍"]
+  end
+
+  subgraph QUEUE["C99 零拷贝并发层 (audio_queue.c)"]
+    PROD["Producer 采集线程<br/>acquire() O(1) 无阻塞"]
+    POOL["capacity + 2 预分配块池<br/>pthread_mutex + CLOCK_MONOTONIC condvar<br/>drop-newest / drop-oldest / block<br/>close 排空 vs abort 21ms 急停"]
+  end
+
+  subgraph PIPE["C++17 Strategy 消费与端侧推理管线 (audio-stream-svc)"]
+    WAV["WavFileSink<br/>44B 显式小端回填"]
+    UDP["UdpAudioStreamSink (非阻塞)<br/>28B 大端头 + CRC16<br/>载荷几何防越界校验"]
+    KWS["纯 C 48k→16k 抽取 + 512点 FFT Log-Mel<br/>ONNX Runtime C API · DS-CNN INT8<br/>(77.9 KB · 单核 1.28 ms)"]
+    PROF["LatencyProfiler + IpcEventBus<br/>jitter P95 26.8μs · io_e2e 118.4μs<br/>full_e2e 1.55ms · flock 限流 Unix IPC"]
+  end
+
+  RECV["UDP 接收诊断端 (audio-stream-recv)<br/>RFC 1982 32位回绕模差分<br/>有界 PLC 静音补偿 (9,600/9,600 零漂移)"]
+  SUB["IPC 订阅客户端<br/>实时唤醒 JSON + STATUS"]
+
+  ALSA --> PROD
+  FILE --> PROD
+  PROD -->|"指针移交 0 malloc"| POOL
+  POOL -->|"pop_timed(25ms)"| WAV
+  POOL --> UDP -->|"UDP 私有流"| RECV
+  POOL --> KWS --> PROF -->|"Unix Socket"| SUB
+```
 
 ### 核心亮点一览（实测 9 + 4 + 8 = 21 阶段全绿）
 
@@ -22,10 +60,8 @@ python3 audio_diag/tests/run_kws_benchmark.py
 
 ---
 
-TinyALSA
-========
-
-[![Build Status](https://travis-ci.org/tinyalsa/tinyalsa.svg?branch=master)](https://travis-ci.org/tinyalsa/tinyalsa)
+TinyALSA (Upstream Baseline Reference)
+======================================
 
 TinyALSA is a small library to interface with ALSA in the Linux kernel.
 
